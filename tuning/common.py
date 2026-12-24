@@ -11,6 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "out")
 CORPUS = os.path.join(HERE, "corpus")
 KEV_URL = os.environ.get("KEV_URL", "http://127.0.0.1:8080/v1/systemone")
+KEV_MODEL = os.environ.get("KEV_MODEL", "")  # optional system-1 model selector (body field)
 LM_URL = os.environ.get("LM_URL", "")
 LM_MODEL = os.environ.get("LM_MODEL", "")
 LM_KEY = os.environ.get("LM_KEY", "")
@@ -45,7 +46,10 @@ def _post(url, payload, key=None, timeout=30):
 
 
 def systemone(state, questions):
-    return _post(KEV_URL, {"state": state, "questions": questions})["answers"]
+    payload = {"state": state, "questions": questions}
+    if KEV_MODEL:
+        payload["model"] = KEV_MODEL
+    return _post(KEV_URL, payload)["answers"]
 
 
 def reflection_lm(prompt):

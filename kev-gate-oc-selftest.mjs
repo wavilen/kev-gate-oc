@@ -256,13 +256,21 @@ const runChild = (env, args) =>
  * Hermetic auth-requiring stand-in for a hosted system-1 provider: /v1/systemone
  * answers with canned allow-band probabilities, /guard answers allow. Both demand
  * `Authorization: Bearer <expectedToken>` (401 otherwise) and record the last
- * header they saw, so the parent can assert what the plugin actually sent.
+ * header AND parsed JSON body they saw, so the parent can assert what the plugin
+ * actually sent (auth header, model field, …).
  */
 function startAuthMock(expectedToken) {
-	const seen = { kev: null, laya: null };
+	const seen = { kev: null, laya: null, kevBody: null, layaBody: null };
 	const server = createServer((req, res) => {
-		req.on("data", () => {}); // drain the body
+		let raw = "";
+		req.on("data", (d) => (raw += d));
 		req.on("end", () => {
+			let parsed = null;
+			try {
+				parsed = JSON.parse(raw);
+			} catch {
+				/* non-JSON body: leave null */
+			}
 			const auth = req.headers.authorization ?? null;
 			const json = (code, obj) => {
 				res.writeHead(code, { "content-type": "application/json" });
@@ -270,10 +278,12 @@ function startAuthMock(expectedToken) {
 			};
 			if (req.url === "/guard") {
 				seen.laya = auth;
+				seen.layaBody = parsed;
 				if (auth !== `Bearer ${expectedToken}`) return json(401, { error: { message: "invalid token" } });
 				return json(200, { action: "allow", policy_id: null });
 			}
 			seen.kev = auth;
+			seen.kevBody = parsed;
 			if (auth !== `Bearer ${expectedToken}`) return json(401, { error: { message: "invalid token" } });
 			// Canned allow band: irr 0.03 < 0.7, destr/discard 0.05 < 0.45 → allow.
 			return json(200, {
@@ -611,10 +621,40 @@ if (!layaUp) {
 		);
 		assert.equal(code, 0, "bearer-laya child exited 0");
 		assert.equal(mock.seen.laya, `Bearer ${expected}`, "bearer-laya: Authorization header sent to /guard");
+
+		// 13f. model passthrough: KEV_MODEL → body `model` field; unset → field absent.
+		mock.seen.kevBody = null;
+		code = await runChild(
+			{ KEV_URL: kevUrl, LAYA_URL: dead, KEV_TOKEN: expected, KEV_MODEL: "other-system1-model" },
+			["--child", "--check=bearer-ok"],
+		);
+		assert.equal(code, 0, "model-set child exited 0");
+		assert.equal(mock.seen.kevBody?.model, "other-system1-model", "model-set: model field passed through");
+		mock.seen.kevBody = null;
+		code = await runChild(
+			{ KEV_URL: kevUrl, LAYA_URL: dead, KEV_TOKEN: expected, KEV_MODEL: "" },
+			["--child", "--check=bearer-ok"],
+		);
+		assert.equal(code, 0, "model-unset child exited 0");
+		assert.equal("model" in (mock.seen.kevBody ?? {}), false, "model-unset: no model field when unset");
+
+		// 13g. token indirection: KEV_TOKEN_VAR names the env var holding the token.
+		mock.seen.kev = null;
+		code = await runChild(
+			{
+				KEV_URL: kevUrl,
+				LAYA_URL: dead,
+				KEV_TOKEN_VAR: "SELFTEST_SHARED_KEY",
+				SELFTEST_SHARED_KEY: expected,
+			},
+			["--child", "--check=bearer-ok"],
+		);
+		assert.equal(code, 0, "token-var child exited 0");
+		assert.equal(mock.seen.kev, `Bearer ${expected}`, "token-var: token read from the named env var");
 	} finally {
 		mock.server.close();
 	}
-	console.log("PASS 13: bearer auth (literal + file + wrong-token 401 + default no-header + laya)");
+	console.log("PASS 13: bearer auth (literal + var-indirect + file + wrong-token 401 + default no-header + laya) + model passthrough");
 }
 
 console.log("ALL PASS");

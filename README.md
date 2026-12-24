@@ -13,10 +13,10 @@ runtime plus the GEPA tuning workflow that this repo's `tuning/` mirrors.
 ## Prerequisites
 
 - **Kev-4B server** — a llama.cpp server exposing the `/v1/systemone` decision endpoint. Default
-  `http://127.0.0.1:8080/v1/systemone`; override with `KEV_URL`. Hosted providers that require auth: set
-  `KEV_TOKEN` (or `KEV_TOKEN_FILE`) — the API shape is identical, the bearer header is the only difference.
-  The plugin **fails open** (one-time warning, guardrails inactive) when Kev is unreachable, so OpenCode keeps
-  working without it — but nothing is gated.
+  `http://127.0.0.1:8080/v1/systemone`; override with `KEV_URL`. Hosted providers: the API shape is
+  identical — set `KEV_TOKEN` / `KEV_TOKEN_VAR` / `KEV_TOKEN_FILE` for auth, and `KEV_MODEL` when the
+  provider serves more than one system-1 model. The plugin **fails open** (one-time warning, guardrails
+  inactive) when Kev is unreachable, so OpenCode keeps working without it — but nothing is gated.
 - **laya-guard** *(optional)* — rule-based never-lower layer at `http://127.0.0.1:8787`; override with
   `LAYA_URL`. If unreachable, the gate runs Kev-only.
 - **Node ≥ 22.6** — only to run the selftest and typecheck (OpenCode loads the plugin itself).
@@ -48,11 +48,13 @@ The plugin imports `@opencode/plugin`; OpenCode's runtime resolves plugin SDK im
 | Var | Default | Purpose |
 |---|---|---|
 | `KEV_URL` | `http://127.0.0.1:8080/v1/systemone` | Kev-4B systemone endpoint. |
+| `KEV_MODEL` | *(unset)* | System-1 model selector, passed as the request `model` field (hosted providers default `jev-latest`). Unset = field omitted → server default. For providers serving multiple models. |
 | `KEV_TOKEN` | *(unset)* | Bearer token for a **hosted** system-1 provider (sent as `Authorization: Bearer …`). Unset = no auth header (local providers need none). Never logged. |
-| `KEV_TOKEN_FILE` | *(unset)* | Alternative token source: path to a file containing the token (trimmed). `KEV_TOKEN` wins when both are set. |
+| `KEV_TOKEN_VAR` | *(unset)* | Name of another env var holding the token (e.g. `KEV_TOKEN_VAR=SOME_PROVIDER_KEY` reuses an existing key). Used only when `KEV_TOKEN` is unset. |
+| `KEV_TOKEN_FILE` | *(unset)* | Alternative token source: path to a file containing the token (trimmed). Last in the resolution chain: `KEV_TOKEN` → `KEV_TOKEN_VAR` → `KEV_TOKEN_FILE`. |
 | `KEV_BOUNCES_CONFIRM` | *(unset)* | Flat negotiation-round override (0–5). Unset = confidence-graded table (3/2/1 rounds by Kev confidence). `0` = straight to confirmation. |
 | `LAYA_URL` | `http://127.0.0.1:8787` | laya-guard never-lower integration (optional). If unreachable, Kev-only mode. |
-| `LAYA_TOKEN` / `LAYA_TOKEN_FILE` | *(unset)* | Same bearer-token pair for the laya-guard endpoint (in case the tiebreak layer is hosted too). |
+| `LAYA_TOKEN` / `LAYA_TOKEN_VAR` / `LAYA_TOKEN_FILE` | *(unset)* | Same bearer-token trio for the laya-guard endpoint (in case the tiebreak layer is hosted too). |
 | `KEV_MISS_LOG` | `~/.omp/tools/kev-tune/out/misses.jsonl` | Best-effort miss ledger. Shared with the omp build so miss history consolidates; set to separate the two. |
 
 ## Behavior
@@ -116,8 +118,8 @@ mock plugin context. It covers the allow band, the final+memoized block band, co
 agent-mediated confirm → re-issue allow, flat `KEV_BOUNCES_CONFIRM` overrides (child processes), the
 context-mode + Code-Mode gate, the write credential scan, the injection screen, the system-prompt nudge,
 `ask_kev` refusal + happy path + command execution path, degradation (laya-down / kev-down / both-down), and
-bearer auth (hermetic mock server: literal token, token file, wrong-token 401 degradation, default no-header,
-laya side).
+bearer auth + model passthrough (hermetic mock server: literal token, `*_TOKEN_VAR` indirection, token file,
+wrong-token 401 degradation, default no-header, laya side, `model` field present/absent).
 
 Type check:
 

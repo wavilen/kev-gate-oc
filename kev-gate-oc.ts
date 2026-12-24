@@ -35,6 +35,10 @@ import { Plugin } from "@opencode/plugin";
 
 const KEV_URL = process.env.KEV_URL ?? "http://127.0.0.1:8080/v1/systemone";
 const KEV_TIMEOUT_MS = 5_000;
+// Optional model selector for the system-1 endpoint (upstream wire contract:
+// SystemOneRequest.model?, hosted providers default "jev-latest"). Unset = the
+// field is omitted from the body → server default; local llama.cpp unchanged.
+const KEV_MODEL = process.env.KEV_MODEL?.trim() || undefined;
 
 // laya-guard integration: parallel never-lower check + disagreement tiebreak + miss ledger.
 const LAYA_URL = process.env.LAYA_URL ?? "http://127.0.0.1:8787";
@@ -46,12 +50,21 @@ const MISS_LOG =
 
 // Optional bearer auth for hosted system-1 providers. Default (unset) sends NO
 // Authorization header — local providers (llama.cpp, laya-guard) need none.
-// The literal env var wins; the *_FILE variant reads the token from a file
-// (trimmed), keeping the secret out of the process environment. The token is
-// never logged, written to the miss ledger, or included in error messages.
-function readSecret(valueEnv: string, fileEnv: string): string | undefined {
+// Resolution order (first non-blank wins):
+//   1. *_TOKEN     — the literal token in the environment
+//   2. *_TOKEN_VAR — the NAME of another env var holding the token (indirection,
+//                    e.g. KEV_TOKEN_VAR=SOME_PROVIDER_KEY reuses an existing key)
+//   3. *_TOKEN_FILE — path to a file containing the token (read + trimmed)
+// The token is never logged, written to the miss ledger, or included in error
+// messages.
+function readSecret(valueEnv: string, varEnv: string, fileEnv: string): string | undefined {
 	const literal = process.env[valueEnv]?.trim();
 	if (literal) return literal;
+	const varName = process.env[varEnv]?.trim();
+	if (varName) {
+		const viaVar = process.env[varName]?.trim();
+		if (viaVar) return viaVar;
+	}
 	const file = process.env[fileEnv]?.trim();
 	if (!file) return undefined;
 	try {
@@ -60,8 +73,8 @@ function readSecret(valueEnv: string, fileEnv: string): string | undefined {
 		return undefined;
 	}
 }
-const KEV_TOKEN = readSecret("KEV_TOKEN", "KEV_TOKEN_FILE");
-const LAYA_TOKEN = readSecret("LAYA_TOKEN", "LAYA_TOKEN_FILE");
+const KEV_TOKEN = readSecret("KEV_TOKEN", "KEV_TOKEN_VAR", "KEV_TOKEN_FILE");
+const LAYA_TOKEN = readSecret("LAYA_TOKEN", "LAYA_TOKEN_VAR", "LAYA_TOKEN_FILE");
 
 function authHeaders(token: string | undefined): Record<string, string> {
 	return token ? { authorization: `Bearer ${token}` } : {};
@@ -198,7 +211,7 @@ async function systemOne(
 	const res = await fetch(KEV_URL, {
 		method: "POST",
 		headers: { "content-type": "application/json", ...authHeaders(KEV_TOKEN) },
-		body: JSON.stringify({ state, questions }),
+		body: JSON.stringify({ ...(KEV_MODEL ? { model: KEV_MODEL } : {}), state, questions }),
 		signal: AbortSignal.timeout(KEV_TIMEOUT_MS),
 	});
 	if (!res.ok) {
