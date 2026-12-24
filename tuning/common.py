@@ -15,11 +15,13 @@ LM_URL = os.environ.get("LM_URL", "")
 LM_MODEL = os.environ.get("LM_MODEL", "")
 LM_KEY = os.environ.get("LM_KEY", "")
 
+# Adopted thresholds (tuning/results/thresholds.json); keep in sync with the
+# plugin constants in kev-gate-oc.ts.
 TH_DEFAULT = {
     "block_irr": 0.7,
     "block_destr": 0.85,
-    "block_discard": 0.9,
-    "confirm_floor": 0.5,
+    "block_discard": 0.85,
+    "confirm_floor": 0.45,
     "confirm_discard": 0.7,
 }
 

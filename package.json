@@ -1,9 +1,40 @@
 {
   "name": "kev-gate-oc",
+  "version": "0.1.0",
+  "description": "Kev-4B decision guardrails for OpenCode: shell command gate, write/edit credential scan, injection screen, Code-Mode gate, and the ask_kev classifier tool.",
   "type": "module",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wavilen/kev-gate-oc.git"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "guardrails",
+    "llm-security",
+    "prompt-injection",
+    "decision-model",
+    "llama-cpp"
+  ],
+  "engines": {
+    "node": ">=22.6"
+  },
+  "files": [
+    "kev-gate-oc.ts",
+    "kev-gate-oc-selftest.mjs",
+    "tuning",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit --module nodenext --moduleResolution nodenext --target esnext --strict --skipLibCheck kev-gate-oc.ts",
+    "selftest": "node --experimental-strip-types kev-gate-oc-selftest.mjs"
+  },
   "devDependencies": {
-    "@opencode-ai/plugin": "^1.3.15",
+    "@opencode/plugin": "^2.6.7",
+    "@types/node": "^24",
     "typescript": "^5.7.0"
   }
 }

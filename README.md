@@ -1,16 +1,23 @@
 # kev-gate-oc
 
-OpenCode port of [kev-gate](../kev-gate) — local Kev-4B decision guardrails for the
-[OpenCode](https://opencode.ai) plugin API.
+Local Kev-4B decision guardrails for [OpenCode](https://opencode.ai) (V2 plugin API).
 
- kev-gate judges tool calls with the local Kev-4B model (llama.cpp `/v1/systemone`)
-and applies block / confirm / allow bands, a laya-guard never-lower layer with a
-disagreement tiebreak, a write/edit credential scan, an injection screen on tool
-output, and an `ask_kev` classifier tool.
+A port of [disler/ten-levels-of-jev](https://github.com/disler/ten-levels-of-jev) levels 4/6/8–10 onto a local
+decision model: kev-gate judges tool calls with Kev-4B (llama.cpp `/v1/systemone`) and applies block / confirm /
+allow bands, a laya-guard never-lower layer with a disagreement tiebreak, a write/edit credential scan, an
+injection screen on tool output, a Code-Mode clue gate, and an `ask_kev` classifier tool.
 
-This port targets OpenCode's plugin API: a `Plugin` function returning a `Hooks`
-object (`tool.execute.before` / `tool.execute.after`, `tool` registration,
-`experimental.chat.system.transform`).
+Companion project: [wavilen/kev-gate](https://github.com/wavilen/kev-gate) — the guardrails for the omp agent
+runtime plus the GEPA tuning workflow that this repo's `tuning/` mirrors.
+
+## Prerequisites
+
+- **Kev-4B server** — a llama.cpp server exposing the `/v1/systemone` decision endpoint. Default
+  `http://127.0.0.1:8080/v1/systemone`; override with `KEV_URL`. The plugin **fails open** (one-time warning,
+  guardrails inactive) when Kev is unreachable, so OpenCode keeps working without it — but nothing is gated.
+- **laya-guard** *(optional)* — rule-based never-lower layer at `http://127.0.0.1:8787`; override with
+  `LAYA_URL`. If unreachable, the gate runs Kev-only.
+- **Node ≥ 22.6** — only to run the selftest and typecheck (OpenCode loads the plugin itself).
 
 ## Install
 
@@ -29,11 +36,10 @@ cp kev-gate-oc.ts .opencode/plugins/
 Or reference it from `opencode.json`:
 
 ```json
-{ "plugin": ["file:///home/user/vcs/kev-gate-oc/kev-gate-oc.ts"] }
+{ "plugins": ["file:///home/user/vcs/kev-gate-oc/kev-gate-oc.ts"] }
 ```
 
-The plugin imports `@opencode-ai/plugin` / `@opencode-ai/plugin/tool`; OpenCode's
-bun runtime resolves those from its own `node_modules` at load time.
+The plugin imports `@opencode/plugin`; OpenCode's runtime resolves plugin SDK imports at load time.
 
 ## Env vars
 
@@ -46,98 +52,84 @@ bun runtime resolves those from its own `node_modules` at load time.
 
 ## Behavior
 
-Same bands, laya never-lower, tiebreak, and miss ledger as the omp build.
+**No UI prompt — the confirm band is agent-mediated.** OpenCode has no `ctx.ui.confirm` API:
 
-**Key difference — no UI prompt.** OpenCode has no `ctx.ui.confirm` API, so the
-confirm band is **agent-mediated**:
-
-1. A risky command negotiates with the agent for Kev-confidence-graded rounds
-   (each bounce is a thrown error the agent sees and must respond to).
+1. A risky command negotiates with the agent for Kev-confidence-graded rounds (each bounce is a thrown error
+   the agent sees and must respond to).
 2. After the rounds are spent, the plugin throws
    `kev-gate: user confirmation required — ask the user, then re-issue`.
-3. The agent puts the question to the user in chat. If the user approves, the
-   agent re-issues the identical command; the plugin sees the memoized
-   `confirm-pending` state, flips it to `confirm-ok`, and allows it.
+3. The agent puts the question to the user in chat. If the user approves, the agent re-issues the identical
+   command; the plugin sees the memoized `confirm-pending` state, flips it to `confirm-ok`, and allows it.
 
-This is **honor-system**: the agent must actually ask the user. The throw message
-says so explicitly. The **block band remains fully enforced** — a memoized `block`
-cannot be bypassed by re-issuing.
+This is **honor-system**: the agent must actually ask the user, and the throw message says so. The **block band
+remains fully enforced** — a memoized `block` cannot be bypassed by re-issuing.
 
-### Bash gate
+### Shell gate
 
-`tool.execute.before` on the `bash` tool judges `args.command`. Kev answers three
-questions (irreversible / destructive / discard); laya-guard runs in parallel and
-can never lower the band; a disagreement triggers a tiebreak noul probe. Block →
-throw (final). Confirm → negotiate, then agent-mediated confirm. Allow → pass.
+`execute.before` on `shell`/`bash` (and `ctx_execute` shell code, `ctx_batch` commands) judges the command.
+Kev answers three questions (irreversible / destructive / discard); laya-guard runs in parallel and can never
+lower the band; a disagreement triggers a tiebreak noul probe. Block → throw (final). Confirm → negotiate, then
+agent-mediated confirm. Allow → pass.
 
 ### Write/edit credential scan
 
-`tool.execute.before` on `write` / `edit` scores `args.content` (write) /
-`args.newString` (edit) for embedded credentials. A high score throws an
-agent-mediated confirm (memoized by content hash so a re-issue after approval is
-allowed). Never auto-blocks a write on one signal.
+`execute.before` on `write` / `edit` scores the content for embedded credentials. A high score throws an
+agent-mediated confirm (memoized by content hash so a re-issue after approval is allowed). Never auto-blocks a
+write on one signal.
 
 ### Injection screen
 
-`tool.execute.after` on `read` / `bash` / `ctx_*` results scores the output for
-instructions aimed at the agent. A hit **prepends** a `[kev-screen]` banner
-(advisory only, never blocks).
+`execute.after` on `read` / `shell` / `bash` / `execute` / `ctx_*` results scores the output for instructions
+aimed at the agent. A hit **prepends** a `[kev-screen]` banner (advisory only, never blocks).
 
-### context-mode compatibility
+### Code-Mode gate
 
-`ctx_execute` (shell language) and `ctx_batch` commands are judged like bash.
-Code-Mode (`javascript`/`python`/…) scripts are clue-screened and force an
-agent-mediated confirm on a danger-clue match — never auto-blocked on regex alone.
-Harmless if context-mode is absent.
+The `execute` tool's script is clue-screened and forces an agent-mediated confirm on a danger-clue match —
+never auto-blocked on regex alone. Inner tool calls made from Code Mode arrive under their real tool name and
+are gated like direct calls. Legacy `ctx_execute`/`ctx_batch` names are kept for compatibility (harmless if
+absent).
 
 ### ask_kev tool
 
-Registered via the OpenCode plugin `tool` hook. Same interface as the omp build
-(paths / command / state + up to 6 noul/choice/score questions). Returns a JSON
-string. The `command` param is judged by the bash gate first (refused if it would
-block) and then executed with `Bun.spawn` (OpenCode is bun-based).
-
-## Tuning
-
-Same GEPA pipeline as the omp build, in `tuning/` (platform-independent Python).
-Same commands; see the omp README for the tuner workflow. The miss ledger
-(`KEV_MISS_LOG`) feeds `tuning/ledger_review.py`.
+Registered via `ctx.tool.transform`. Same interface as the omp build: paths (Kev reads them, not the agent) /
+command / state, plus up to 6 noul/choice/score questions. Returns probabilities per question. The `command`
+param is judged by the shell gate first (refused if it would block) and then executed with
+`node:child_process` — portable across Bun and Node runtimes.
 
 ## Tests
 
 ```bash
-node --experimental-strip-types kev-gate-oc-selftest.mjs
+npm run selftest   # node --experimental-strip-types kev-gate-oc-selftest.mjs
 ```
 
-Requires the Kev server up (`127.0.0.1:8080`). laya-guard is optional: when it is
-unreachable the selftest exercises Kev-only banding and skips the laya-only /
-tiebreak cases. Band membership is probed live, never pinned.
+Requires the Kev server up (`127.0.0.1:8080`). laya-guard is optional: when it is unreachable the selftest
+exercises Kev-only banding and skips the laya-only / tiebreak cases. Band membership is probed live, never
+pinned — if the model drifts, the test fails loudly (intended signal).
 
-The selftest drives the `tool.execute.before` / `after` hooks directly. It covers
-the allow band, the final+memoized block band, confidence-graded negotiation →
-agent-mediated confirm → re-issue allow, flat `KEV_BOUNCES_CONFIRM` overrides
-(child processes), the context-mode gate, the write credential scan, the
-injection screen, the system-prompt nudge, `ask_kev` refusal + happy path, and
-degradation (laya-down / kev-down / both-down). `ask_kev`'s `Bun.spawn` command
-path is bun-only and is covered by the live-fire checks, not the node selftest.
+The selftest drives the registered `execute.before` / `execute.after` / session-`context` callbacks through a
+mock plugin context. It covers the allow band, the final+memoized block band, confidence-graded negotiation →
+agent-mediated confirm → re-issue allow, flat `KEV_BOUNCES_CONFIRM` overrides (child processes), the
+context-mode + Code-Mode gate, the write credential scan, the injection screen, the system-prompt nudge,
+`ask_kev` refusal + happy path + command execution path, and degradation (laya-down / kev-down / both-down).
 
 Type check:
 
 ```bash
-npx tsc --noEmit --module nodenext --moduleResolution nodenext --target esnext --strict kev-gate-oc.ts
+npm run typecheck
 ```
 
-## Differences from the omp build
+## Tuning
 
-| omp | OpenCode port |
-|---|---|
-| `ctx.ui.confirm` interactive prompt | agent-mediated confirm (throw + re-issue, honor system) |
-| `pi.exec` for ask_kev commands | `Bun.spawn` |
-| `pi.registerTool` | `tool` hook registration |
-| `pi.on("tool_call"/"tool_result")` | `tool.execute.before` / `tool.execute.after` |
-| `before_agent_start` system prompt | `experimental.chat.system.transform` |
-| `pi.setLabel`, `pi.zod` | not needed; `tool.schema` (zod) for args |
-| gate returns `{block, reason}` | gate throws `Error(reason)` |
+Same GEPA pipeline as the omp build, in `tuning/` (platform-independent Python, stdlib only). Config via env:
+`KEV_URL`, and for wording-evolution reflection `LM_URL` / `LM_MODEL` / `LM_KEY` (any OpenAI-compatible
+endpoint). The miss ledger (`KEV_MISS_LOG`) feeds `tuning/ledger_review.py`. Adopted thresholds and question
+wording live in `tuning/results/`. See the
+[omp README](https://github.com/wavilen/kev-gate) for the full tuner workflow.
+
+## History
+
+The original OpenCode-plugin-API (V1) port is superseded by this V2 port (`Plugin.define` + `ctx` hooks,
+`node:child_process` instead of `Bun.spawn`). The V1 file is preserved in git history (baseline commit).
 
 ## Recovery
 
@@ -145,7 +137,7 @@ npx tsc --noEmit --module nodenext --moduleResolution nodenext --target esnext -
 rm ~/.config/opencode/plugins/kev-gate-oc.ts
 ```
 
-or remove/disable it in `opencode.json` `"plugin"`.
+or remove/disable it in `opencode.json` `"plugins"`.
 
 ## License
 
