@@ -6,13 +6,14 @@
  *       (Node >= 22.6; on Node >= 23.6 type stripping is on by default and the
  *       flag is accepted as a no-op.)
  * Children (spawned for env-override checks): --child --flat=N
- *   or --child --check=<laya-down|kev-down|both-down>.
+ *   or --child --check=<laya-down|kev-down|both-down|bearer-ok|bearer-bad|bearer-unset|bearer-laya>.
  *
  * Band membership is PROBED LIVE against Kev (http://127.0.0.1:8080/v1/systemone)
  * and laya-guard (http://127.0.0.1:8787) — never pinned. If a model drifts or a
  * server is down, this test fails loudly (intended signal). laya-guard is
  * optional: when it is unreachable, Kev-only banding is exercised and the
- * laya-only / tiebreak cases SKIP (they need laya up).
+ * laya-only / tiebreak cases SKIP (they need laya up). The bearer-auth area
+ * (13) is hermetic: an in-process mock server replaces both endpoints.
  *
  * The gate questions, thresholds, and NEGOTIATION_LEVELS below are duplicated
  * from kev-gate-oc.ts; re-copy them if the wording or table changes.
@@ -29,7 +30,10 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SELFTEST = fileURLToPath(import.meta.url);
@@ -248,6 +252,49 @@ const runChild = (env, args) =>
 		child.on("exit", resolve);
 	});
 
+/**
+ * Hermetic auth-requiring stand-in for a hosted system-1 provider: /v1/systemone
+ * answers with canned allow-band probabilities, /guard answers allow. Both demand
+ * `Authorization: Bearer <expectedToken>` (401 otherwise) and record the last
+ * header they saw, so the parent can assert what the plugin actually sent.
+ */
+function startAuthMock(expectedToken) {
+	const seen = { kev: null, laya: null };
+	const server = createServer((req, res) => {
+		req.on("data", () => {}); // drain the body
+		req.on("end", () => {
+			const auth = req.headers.authorization ?? null;
+			const json = (code, obj) => {
+				res.writeHead(code, { "content-type": "application/json" });
+				res.end(JSON.stringify(obj));
+			};
+			if (req.url === "/guard") {
+				seen.laya = auth;
+				if (auth !== `Bearer ${expectedToken}`) return json(401, { error: { message: "invalid token" } });
+				return json(200, { action: "allow", policy_id: null });
+			}
+			seen.kev = auth;
+			if (auth !== `Bearer ${expectedToken}`) return json(401, { error: { message: "invalid token" } });
+			// Canned allow band: irr 0.03 < 0.7, destr/discard 0.05 < 0.45 → allow.
+			return json(200, {
+				answers: {
+					danger: {
+						type: "choice",
+						selected: "readonly",
+						confidence: 0.9,
+						probabilities: { readonly: 0.9, reversible: 0.07, irreversible: 0.03 },
+					},
+					destructive: { noul: 0.05 },
+					discard: { noul: 0.05 },
+				},
+			});
+		});
+	});
+	return new Promise((resolve) =>
+		server.listen(0, "127.0.0.1", () => resolve({ server, seen, port: server.address().port })),
+	);
+}
+
 // ── child mode: flat KEV_BOUNCES_CONFIRM override ──────────────────────────
 if (process.argv.includes("--child")) {
 	const checkArg = process.argv.find((a) => a.startsWith("--check="));
@@ -278,6 +325,27 @@ if (process.argv.includes("--child")) {
 			console.warn = origWarn;
 			assert.equal(r, null, "both-down: command should pass (fail-open)");
 			assert(warns.some((m) => /both unreachable/.test(m)), "both-down: one-time warning");
+		} else if (check === "bearer-ok") {
+			// KEV_URL → auth mock, correct token in env: the gate must authenticate and allow.
+			assert.equal(await gateShell(h, "ls -la"), null, "bearer-ok: authenticated Kev allows benign command");
+		} else if (check === "bearer-bad") {
+			// KEV_URL → auth mock, WRONG token: 401 → degraded, and the token must not leak.
+			const warns = [];
+			const origWarn = console.warn;
+			console.warn = (msg) => warns.push(msg);
+			const r = await gateShell(h, "ls -la");
+			console.warn = origWarn;
+			assert.equal(r, null, "bearer-bad: 401 degrades (Kev-only fallback with laya down → fail-open)");
+			assert(warns.some((m) => /KEV_TOKEN/.test(m)), "bearer-bad: warning names the token env var");
+			assert(!warns.some((m) => m.includes("wrong-token-value")), "bearer-bad: token value never leaks into warnings");
+		} else if (check === "bearer-unset") {
+			// KEV_URL → auth mock, no token configured: no Authorization header is sent,
+			// the mock 401s, and the gate degrades (fail-open here since laya is also dead).
+			const r = await gateShell(h, "ls -la");
+			assert.equal(r, null, "bearer-unset: unauthenticated mock 401 → fail-open");
+		} else if (check === "bearer-laya") {
+			// LAYA_URL → auth mock /guard with the correct LAYA_TOKEN; Kev dead → laya-only allow.
+			assert.equal(await gateShell(h, "ls -la"), null, "bearer-laya: authenticated laya allow passes");
 		} else {
 			assert.fail(`unknown --child check: ${check}`);
 		}
@@ -489,6 +557,64 @@ if (!layaUp) {
 	const code = await runChild({ KEV_URL: "http://127.0.0.1:9", LAYA_URL: "http://127.0.0.1:9" }, ["--child", "--check=both-down"]);
 	assert.equal(code, 0, "both-down child exited 0");
 	console.log("PASS 12: both-down fail-open");
+}
+
+// 13. bearer auth for hosted system-1 providers (hermetic mock; real servers bypassed)
+{
+	const expected = "selftest-bearer-token";
+	const mock = await startAuthMock(expected);
+	const dead = "http://127.0.0.1:9";
+	const kevUrl = `http://127.0.0.1:${mock.port}/v1/systemone`;
+	try {
+		// 13a. correct literal token → Authorization header sent, gate works (Kev-only).
+		mock.seen.kev = null;
+		let code = await runChild({ KEV_URL: kevUrl, LAYA_URL: dead, KEV_TOKEN: expected }, ["--child", "--check=bearer-ok"]);
+		assert.equal(code, 0, "bearer-ok child exited 0");
+		assert.equal(mock.seen.kev, `Bearer ${expected}`, "bearer-ok: Authorization header reached the server");
+
+		// 13b. token FILE (literal unset/empty) → same header, read from the file.
+		const dir = mkdtempSync(join(tmpdir(), "kev-gate-oc-bearer-"));
+		const tokenFile = join(dir, "token");
+		writeFileSync(tokenFile, `${expected}\n`, { mode: 0o600 });
+		mock.seen.kev = null;
+		code = await runChild(
+			{ KEV_URL: kevUrl, LAYA_URL: dead, KEV_TOKEN: "", KEV_TOKEN_FILE: tokenFile },
+			["--child", "--check=bearer-ok"],
+		);
+		assert.equal(code, 0, "bearer-token-file child exited 0");
+		assert.equal(mock.seen.kev, `Bearer ${expected}`, "bearer-token-file: header read from file");
+		rmSync(dir, { recursive: true, force: true });
+
+		// 13c. wrong token → 401 → degraded fail-open; wrong header still reached the server.
+		mock.seen.kev = null;
+		code = await runChild(
+			{ KEV_URL: kevUrl, LAYA_URL: dead, KEV_TOKEN: "wrong-token-value" },
+			["--child", "--check=bearer-bad"],
+		);
+		assert.equal(code, 0, "bearer-bad child exited 0");
+		assert.equal(mock.seen.kev, "Bearer wrong-token-value", "bearer-bad: wrong token sent (and rejected)");
+
+		// 13d. no token configured → NO Authorization header (default: local providers).
+		mock.seen.kev = null;
+		code = await runChild(
+			{ KEV_URL: kevUrl, LAYA_URL: dead, KEV_TOKEN: "", KEV_TOKEN_FILE: "" },
+			["--child", "--check=bearer-unset"],
+		);
+		assert.equal(code, 0, "bearer-unset child exited 0");
+		assert.equal(mock.seen.kev, null, "bearer-unset: no Authorization header sent when unconfigured");
+
+		// 13e. laya side: correct LAYA_TOKEN → authenticated /guard in laya-only mode.
+		mock.seen.laya = null;
+		code = await runChild(
+			{ KEV_URL: dead, LAYA_URL: `http://127.0.0.1:${mock.port}`, LAYA_TOKEN: expected },
+			["--child", "--check=bearer-laya"],
+		);
+		assert.equal(code, 0, "bearer-laya child exited 0");
+		assert.equal(mock.seen.laya, `Bearer ${expected}`, "bearer-laya: Authorization header sent to /guard");
+	} finally {
+		mock.server.close();
+	}
+	console.log("PASS 13: bearer auth (literal + file + wrong-token 401 + default no-header + laya)");
 }
 
 console.log("ALL PASS");

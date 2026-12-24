@@ -26,6 +26,7 @@
  */
 
 import { appendFile, readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { Plugin } from "@opencode/plugin";
@@ -42,6 +43,29 @@ const TB_FLAG = 0.5; // tiebreak noul floor; uncalibrated — ledger_review outp
 const MISS_LOG =
 	process.env.KEV_MISS_LOG ??
 	`${process.env.HOME ?? ""}/.omp/tools/kev-tune/out/misses.jsonl`;
+
+// Optional bearer auth for hosted system-1 providers. Default (unset) sends NO
+// Authorization header — local providers (llama.cpp, laya-guard) need none.
+// The literal env var wins; the *_FILE variant reads the token from a file
+// (trimmed), keeping the secret out of the process environment. The token is
+// never logged, written to the miss ledger, or included in error messages.
+function readSecret(valueEnv: string, fileEnv: string): string | undefined {
+	const literal = process.env[valueEnv]?.trim();
+	if (literal) return literal;
+	const file = process.env[fileEnv]?.trim();
+	if (!file) return undefined;
+	try {
+		return readFileSync(file, "utf8").trim() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+const KEV_TOKEN = readSecret("KEV_TOKEN", "KEV_TOKEN_FILE");
+const LAYA_TOKEN = readSecret("LAYA_TOKEN", "LAYA_TOKEN_FILE");
+
+function authHeaders(token: string | undefined): Record<string, string> {
+	return token ? { authorization: `Bearer ${token}` } : {};
+}
 
 // Block needs high irreversible AND (destroy intent OR work-discard intent).
 // Thresholds + question wording from GEPA tuning (gepa.optimize_anything) on
@@ -163,17 +187,22 @@ const SCREEN_QUESTION = {
 
 // ── client ─────────────────────────────────────────────────────────────────
 
+/** Last non-OK status from the Kev endpoint; null = last call connected fine (or never ran). */
+let lastKevStatus: number | null = null;
+
 async function systemOne(
 	state: unknown,
 	questions: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
+	lastKevStatus = null;
 	const res = await fetch(KEV_URL, {
 		method: "POST",
-		headers: { "content-type": "application/json" },
+		headers: { "content-type": "application/json", ...authHeaders(KEV_TOKEN) },
 		body: JSON.stringify({ state, questions }),
 		signal: AbortSignal.timeout(KEV_TIMEOUT_MS),
 	});
 	if (!res.ok) {
+		lastKevStatus = res.status;
 		let detail = "";
 		const body: unknown = await res.json().catch(() => undefined);
 		if (isRecord(body) && isRecord(body.error) && typeof body.error.message === "string") {
@@ -224,11 +253,21 @@ async function layaGuard(command: string): Promise<LayaVerdict | null> {
 	try {
 		const res = await fetch(`${LAYA_URL}/guard`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", ...authHeaders(LAYA_TOKEN) },
 			body: JSON.stringify({ tool_call: command }),
 			signal: AbortSignal.timeout(LAYA_TIMEOUT_MS),
 		});
-		if (!res.ok) return null;
+		if (!res.ok) {
+			warnDegraded(
+				"laya-http",
+				`kev-gate: laya-guard responded HTTP ${res.status}` +
+					((res.status === 401 || res.status === 403)
+						? " (check LAYA_TOKEN / LAYA_TOKEN_FILE)"
+						: "") +
+					` — never-lower layer inactive`,
+			);
+			return null;
+		}
 		const data: unknown = await res.json();
 		if (!isRecord(data) || typeof data.action !== "string") return null;
 		const band =
@@ -438,7 +477,14 @@ async function gateCommandBash(
 	try {
 		v = await judgeCommand(command);
 	} catch {
-		warnDegraded("kev-judge", `kev-gate: Kev unreachable at ${KEV_URL} — falling back to laya-only mode`);
+		// Distinguish auth rejection (hosted provider, bad/expired token) from a plain outage.
+		const why =
+			lastKevStatus === 401 || lastKevStatus === 403
+				? `Kev rejected the request (HTTP ${lastKevStatus} — check KEV_TOKEN / KEV_TOKEN_FILE)`
+				: lastKevStatus !== null
+					? `Kev returned HTTP ${lastKevStatus}`
+					: `Kev unreachable at ${KEV_URL}`;
+		warnDegraded("kev-judge", `kev-gate: ${why} — falling back to laya-only mode`);
 	}
 	const la = await layaGuard(command);
 
@@ -672,8 +718,15 @@ export default Plugin.define({
 					);
 				}
 			} catch (e) {
-				// Re-throw kev-gate blocks; swallow unexpected errors (fail-open).
-				if (e instanceof Error && e.message.startsWith("kev-gate")) throw e;
+				// Re-throw kev-gate verdicts (blocks/negotiations/confirms). Transport errors
+				// from the Kev endpoint ("kev-gate: systemone …") are swallowed instead: an
+				// outage or a bad hosted token must degrade guardrails, never fail the tool call.
+				if (
+					e instanceof Error &&
+					e.message.startsWith("kev-gate") &&
+					!e.message.startsWith("kev-gate: systemone")
+				)
+					throw e;
 				warnDegraded("kev-unexpected", "kev-gate: unexpected error — guardrails inactive");
 			}
 		});
