@@ -1,6 +1,6 @@
 {
   "name": "kev-gate-oc",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Kev-4B decision guardrails for OpenCode: shell command gate, write/edit credential scan, injection screen, Code-Mode gate, and the ask_kev classifier tool.",
   "type": "module",
   "private": true,
