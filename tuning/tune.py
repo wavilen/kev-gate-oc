@@ -17,7 +17,8 @@ from common import (
     Probs,
     band_of,
     load_corpus,
-    probe_command,
+    load_thresholds,
+    probe_commands,
     probe_noul,
     reflection_lm,
     split,
@@ -68,6 +69,8 @@ def validate(target, spec):
 
 
 def make_evaluator(target, corpus):
+    th = load_thresholds()  # same thresholds production runs (results/thresholds.json)
+
     def evaluator(candidate):
         try:
             spec = parse_candidate(candidate)
@@ -80,11 +83,15 @@ def make_evaluator(target, corpus):
             return 0.0
         cache = Probs(target, spec, "tune")
         total, lines = 0.0, []
+        # Commands evals are probe-bound (one Kev call per train command): batch
+        # them through the thread pool instead of a serial loop.
+        cmd_probs = None
+        if target == "commands":
+            cmd_probs = probe_commands(cache, spec, [ex["command"] for ex in corpus])
         for ex in corpus:
             if target == "commands":
-                p = probe_command(cache, spec, ex["command"])
-                pred = band_of(p, {"block_irr": 0.7, "block_destr": 0.85, "block_discard": 0.9,
-                                   "confirm_floor": 0.5, "confirm_discard": 0.7})
+                p = cmd_probs[ex["command"]]
+                pred = band_of(p, th)
                 gold = ex["band"]
                 d = abs(BAND_IDX[pred] - BAND_IDX[gold])
                 s = 1.0 if d == 0 else (0.5 if d == 1 else 0.0)

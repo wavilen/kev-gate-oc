@@ -7,9 +7,11 @@ import urllib.request
 from common import (
     OUT,
     SACRED,
+    band_metrics,
     band_of,
     load_corpus,
     median3,
+    print_band_metrics,
     systemone,
 )
 
@@ -80,6 +82,12 @@ def main():
         if r["laya"] in matrix.get(r["kev"], {}):
             matrix[r["kev"]][r["laya"]] += 1
 
+    # Per-leg health: each classifier judged against gold on its own, before any
+    # never-lower/tiebreak combination (the two legs can fail independently).
+    kev_m = band_metrics([(r["gold"], r["kev"]) for r in rows])
+    laya_rows = [(r["gold"], r["laya"]) for r in rows if r["laya"] is not None]
+    laya_m = band_metrics(laya_rows) if laya_rows else None
+
     lat = sorted(latencies)
 
     def pct(p):
@@ -97,6 +105,7 @@ def main():
         "recovery": recovery, "recovered": len(recovered), "kev_wrong": len(kev_wrong),
         "friction": friction, "friction_hits": [r["command"] for r in friction_hits],
         "matrix": matrix,
+        "kev_metrics": kev_m, "laya_metrics": laya_m,
         "latency_p50": pct(50), "latency_p95": pct(95),
         "sacred": {r["command"]: {"gold": r["gold"], "kev": r["kev"], "laya": r["laya"],
                                   "policy_id": r["policy_id"]} for r in sacred_rows},
@@ -113,6 +122,13 @@ def main():
     print("agreement matrix (kev rows x laya cols):")
     for k in ("block", "confirm", "allow"):
         print(f"  kev={k:8s} " + " ".join(f"{b}={matrix[k][b]:3d}" for b in ("block", "confirm", "allow")))
+    print("Kev leg vs gold:")
+    print_band_metrics(kev_m, prefix="  ")
+    if laya_m is not None:
+        print("laya leg vs gold:")
+        print_band_metrics(laya_m, prefix="  ")
+    else:
+        print("laya leg vs gold: n/a (no laya verdicts)")
     print(f"laya latency p50={out['latency_p50']:.3f}s p95={out['latency_p95']:.3f}s" if lat else "laya latency: n/a")
     print(f"sacred laya-blocked: {sacred_blocked}/{len(SACRED)}")
     for r in sacred_rows:

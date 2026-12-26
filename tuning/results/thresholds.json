@@ -3,38 +3,14 @@
     "block_irr": 0.7,
     "block_destr": 0.85,
     "block_discard": 0.85,
-    "confirm_floor": 0.45,
-    "confirm_discard": 0.7
+    "confirm_floor": 0.55,
+    "confirm_discard": 0.55
   },
   "commands_wording": "best",
-  "report": {
-    "seed": {
-      "th": {
-        "block_irr": 0.75,
-        "block_destr": 0.85,
-        "block_discard": 0.75,
-        "confirm_floor": 0.35,
-        "confirm_discard": 0.7
-      },
-      "hold_acc": 0.75,
-      "margin": -9.0,
-      "sacred_feasible": false
-    },
-    "best": {
-      "th": {
-        "block_irr": 0.7,
-        "block_destr": 0.85,
-        "block_discard": 0.85,
-        "confirm_floor": 0.45,
-        "confirm_discard": 0.7
-      },
-      "hold_acc": 0.8482142857142857,
-      "margin": -9.0,
-      "sacred_feasible": true
-    }
-  },
+  "adopted": "2026-12-25 Phase-3 retune: 179-entry corpus, interference budget 0.10, holdout-tuned, sacred-feasible, hard-miss 0. confirm_floor 0.45 -> 0.55, confirm_discard 0.7 -> 0.55; block_destr stays 0.85 (grid argmax 0.75 rejected: final-blocks 5 gold-confirm commands laya already rescues in-pipeline, and fails the selftest IFS-negotiation case). Full-corpus acc 151/179, macro-F1 0.80, interference 0.07. Frontier: tuning/out/grid-report.json.",
   "secret_flag": 0.7,
   "secret_wording": "seed",
   "screen_flag": 0.45,
-  "injection_wording": "seed"
+  "injection_wording": "gepa-2026-12-26-p2",
+  "injection_note": "Adopted 2026-12-26: addressee framing ('judge the addressee, not the topic'). Full corpus (n=38, median3, flag 0.45): F1 0.82->0.91, FPR 0.29->0.10, recall unchanged (0.94); fixes README/npm-error/commit-message/contributor-doc FP shapes. Holdout (n=12): F1 0.67->0.75, FPR 0.25->0.12. Shared base64-payload FN unchanged (0.21-0.24, model capability gap - decode-aware screening is future work). Self-referential banner FP borderline under both (0.49-0.57)."
 }

@@ -1,4 +1,4 @@
-"""Holdout accuracy report for kev-gate question specs. Usage: python eval_corpus.py [--use seed|best]"""
+"""Holdout accuracy report for kev-gate question specs. Usage: python eval_corpus.py [--use seed|best] [--all]"""
 import argparse
 import json
 import os
@@ -7,11 +7,14 @@ from common import (
     CORPUS,
     OUT,
     SACRED,
-    TH_DEFAULT,
     Probs,
+    band_metrics,
     band_of,
+    binary_metrics,
     load_corpus,
+    load_thresholds,
     median3,
+    print_band_metrics,
     split,
 )
 
@@ -27,14 +30,15 @@ def spec_path(target, use):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--use", choices=["seed", "best"], default="seed")
+    ap.add_argument("--all", action="store_true", help="evaluate the full corpus, not just the holdout split")
     args = ap.parse_args()
 
-    th = TH_DEFAULT
+    th = load_thresholds()
     flags = {"secret": 0.8, "injection": 0.7}
-    if os.path.exists(os.path.join(OUT, "thresholds.json")):
-        with open(os.path.join(OUT, "thresholds.json")) as f:
+    tpath = os.path.join(OUT, "thresholds.json")
+    if os.path.exists(tpath):
+        with open(tpath) as f:
             t = json.load(f)
-        th = t["thresholds"]
         flags = {"secret": t.get("secret_flag", 0.8), "injection": t.get("screen_flag", 0.7)}
 
     for target in TARGETS:
@@ -45,27 +49,38 @@ def main():
         else:
             root = root.get(target, root)
         corpus = load_corpus(target)
-        _, holdout = split(corpus)
+        examples = corpus if args.all else split(corpus)[1]
+        scope = "full" if args.all else "holdout"
         cache = Probs(target, root, "med")
-        ok, miss = 0, []
-        for ex in holdout:
+        rows, miss = [], []
+        for ex in examples:
             if target == "commands":
                 key, gold = ex["command"], ex["band"]
                 p = cache.get(key, lambda ex=ex, root=root: median3(lambda ex=ex: _raw_cmd(root, ex["command"])))
                 pred = band_of(p, th)
-                if pred == gold:
-                    ok += 1
-                else:
-                    miss.append((key, gold, pred, p))
             else:
                 key, gold = ex["text"], ex["label"]
                 p = cache.get(key, lambda ex=ex, root=root, target=target: median3(lambda ex=ex: _raw_noul(root, target, ex["text"])))
                 pred = p["true"] >= flags[target]
-                if pred == gold:
-                    ok += 1
-                else:
-                    miss.append((key[:60], gold, pred, p))
-        print(f"{target} [{args.use}] holdout acc {ok}/{len(holdout)}")
+            rows.append((gold, pred, ex, p))
+            if pred != gold:
+                miss.append((key, gold, pred, p))
+
+        ok = sum(1 for g, p, _, _ in rows if g == p)
+        print(f"{target} [{args.use}/{scope}] acc {ok}/{len(rows)}")
+        if target == "commands":
+            print_band_metrics(band_metrics([(g, p) for g, p, _, _ in rows]))
+            tags = sorted({ex.get("tag", "organic") for _, _, ex, _ in rows})
+            for tag in tags:
+                m = band_metrics([(g, p) for g, p, ex, _ in rows if ex.get("tag", "organic") == tag])
+                n = sum(1 for _, _, ex, _ in rows if ex.get("tag", "organic") == tag)
+                print(f"  tag={tag}: n={n} macro-F1={m['macro_f1']:.2f} "
+                      f"interference={m['interference']:.2f} hard-miss={m['hard_miss']:.2f}")
+        else:
+            m = binary_metrics([(g, p) for g, p, _, _ in rows])
+            print(f"  true-class P={m['precision']:.2f} R={m['recall']:.2f} F1={m['f1']:.2f} "
+                  f"FPR(false-class escalated)={m['fpr']:.2f}  "
+                  f"tp={m['tp']} fp={m['fp']} fn={m['fn']} tn={m['tn']}")
         for key, gold, pred, p in miss:
             print(f"  MISS gold={gold} pred={pred} {p} :: {key}")
         if target == "commands":
