@@ -59,6 +59,34 @@ The plugin imports `@opencode/plugin`; OpenCode's runtime resolves plugin SDK im
 
 ## Behavior
 
+```mermaid
+flowchart TD
+    CMD["shell / bash command<br/>(ctx_execute shell · ctx_batch)"] --> MEM{"memo?"}
+    MEM -- "block" --> BLKF["throw — already blocked,<br/>not bypassable"]
+    MEM -- "allow / confirm-ok" --> ALW["ALLOW — passthrough"]
+    MEM -- "confirm-pending<br/>(user approved)" --> FLIP["flip → confirm-ok"] --> ALW
+    MEM -- "fresh" --> SA{"staticAllow?<br/>DENY guard + SAFE patterns,<br/>no metachars / newlines"}
+    SA -- "yes" --> ALW
+    SA -- "no" --> PRB["Promise.allSettled —<br/>parallel probe"]
+    PRB --> KEV["Kev-4B /v1/systemone<br/>irreversible · destructive · discard"]
+    PRB --> LAY["laya-guard /guard<br/>allow · review · block"]
+    KEV --> BAND{"Kev band rule<br/>block: irr ≥ 0.7 and destr/disc ≥ 0.85<br/>confirm: any ≥ 0.55"}
+    BAND --> MIX{"laya never-lower<br/>+ tiebreak on disagreement<br/>TB_FLAG 0.55"}
+    LAY --> MIX
+    MIX -- "tiebreak ≥ 0.55" --> BLK["BLOCK — final, memoized"]
+    MIX -- "confirm" --> NEG["Negotiation 1–3 rounds<br/>← Kev danger-pick confidence<br/>KEV_BOUNCES_CONFIRM flat 0–5"]
+    NEG -- "rounds spent" --> CONF["throw — user confirmation<br/>required (confirm-pending)"]
+    CONF -- "agent asks user,<br/>re-issues identical" --> FLIP
+    MIX -- "allow" --> ALW
+    DEG["degradation — Kev down: laya-only ·<br/>laya down: Kev-only · both: fail-open"] -.-> PRB
+    W["write / edit content"] --> SEC["credential scan<br/>noul ≥ secret flag →<br/>agent-mediated confirm"]
+    OUT["tool output<br/>read · shell · execute · ctx_*"] --> INJ["injection screen<br/>[kev-screen] banner —<br/>advisory, never blocks"]
+    E["execute script (Code-Mode)"] --> CM{"codeModeExempt?<br/>memory/journal/classifier-only"}
+    CM -- "exempt" --> ALW
+    CM -- "danger clues" --> CMC["agent-mediated confirm —<br/>never auto-block on regex"]
+    AK["ask_kev tool"] --> AKJ["command judged by shell gate<br/>first (refuse if block) → exec"]
+```
+
 **No UI prompt — the confirm band is agent-mediated.** OpenCode has no `ctx.ui.confirm` API:
 
 1. A risky command negotiates with the agent for Kev-confidence-graded rounds (each bounce is a thrown error
@@ -137,6 +165,22 @@ Same GEPA pipeline as the omp build, in `tuning/` (platform-independent Python, 
 endpoint). The miss ledger (`KEV_MISS_LOG`) feeds `tuning/ledger_review.py`. Adopted thresholds and question
 wording live in `tuning/results/`. See the
 [omp README](https://github.com/wavilen/kev-gate) for the full tuner workflow.
+
+```mermaid
+flowchart LR
+    C["labeled corpus<br/>commands 189 · secret · injection"] --> SP["extract_plugin_spec.mjs<br/>specs from live plugin"]
+    SP --> SD["specs-seed.json"]
+    C --> EV["evaluator — Kev probe per example<br/>parallel ThreadPool + Probs cache"]
+    K[("Kev-4B /v1/systemone")] -.-> EV
+    SD --> G["GEPA loop — reflection LM evolves<br/>wording · cap 4096 · budgets 300/150/150"]
+    EV --> G
+    L[("reflection LM<br/>OpenAI-compatible")] -.-> G
+    G --> B["out/best-*.json per target"]
+    B --> GR["grid.py — threshold grid × wording<br/>FP-budget + sacred-feasible"]
+    GR --> TH["results/thresholds.json<br/>production source of truth"]
+    TH --> E["eval_corpus.py — holdout<br/>accuracy · sacred · interference · hard-miss"]
+    E --> SHIP["ship — adopted wording + thresholds →<br/>kev-gate-oc.ts constants"]
+```
 
 ## History
 
