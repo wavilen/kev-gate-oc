@@ -30,7 +30,9 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit --module nodenext --moduleResolution nodenext --target esnext --strict --skipLibCheck kev-gate-oc.ts",
-    "selftest": "node --experimental-strip-types kev-gate-oc-selftest.mjs"
+    "selftest": "node --experimental-strip-types kev-gate-oc-selftest.mjs",
+    "check:sync": "python3 tuning/sync_thresholds.py --check",
+    "validate": "python3 tuning/validate.py"
   },
   "devDependencies": {
     "@opencode/plugin": "^2.6.7",
