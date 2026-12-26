@@ -162,19 +162,23 @@ class Probs:
             return {k: self.data[k] for k in keys}
 
 
-def _make_cmd_probe(spec, cmd):
-    def p():
-        a = systemone(
-            {"command": cmd},
-            {"danger": spec["danger"], "destructive": spec["destructive"], "discard": spec["discard"]},
-        )
-        return {
-            "irreversible": a["danger"]["probabilities"].get("irreversible", 0.0),
-            "destructive": a["destructive"]["noul"],
-            "discard": a["discard"]["noul"],
-        }
+def raw_cmd(spec, cmd):
+    """One Kev probe for a command under a commands spec (danger/destructive/
+    discard questions). Single shared entry point for the tuning harness —
+    grid/eval/validate must not carry their own copies (drift class)."""
+    a = systemone(
+        {"command": cmd},
+        {"danger": spec["danger"], "destructive": spec["destructive"], "discard": spec["discard"]},
+    )
+    return {
+        "irreversible": a["danger"]["probabilities"].get("irreversible", 0.0),
+        "destructive": a["destructive"]["noul"],
+        "discard": a["discard"]["noul"],
+    }
 
-    return p
+
+def _make_cmd_probe(spec, cmd):
+    return lambda: raw_cmd(spec, cmd)
 
 
 def probe_command(cache, spec, cmd):
@@ -186,12 +190,15 @@ def probe_commands(cache, spec, cmds, workers=None):
     return cache.get_many(cmds, lambda cmd: _make_cmd_probe(spec, cmd)(), workers=workers)
 
 
-def probe_noul(cache, spec, kind, text):
-    def p():
-        a = systemone({"content": text}, {kind: spec})
-        return {"true": a[kind]["noul"]}
+def raw_noul(spec, kind, text):
+    """One Kev probe for a text under a secret/screen spec. Shared entry point —
+    see raw_cmd."""
+    a = systemone({"content": text}, {kind: spec})
+    return {"true": a[kind]["noul"]}
 
-    return cache.get(text, p)
+
+def probe_noul(cache, spec, kind, text):
+    return cache.get(text, lambda: raw_noul(spec, kind, text))
 
 
 def median3(probe):

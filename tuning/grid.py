@@ -20,6 +20,8 @@ from common import (
     band_of,
     load_corpus,
     median3,
+    raw_cmd,
+    raw_noul,
     split,
 )
 
@@ -114,26 +116,13 @@ def flag_scan(probs, labels):
 
 def cmd_probs(spec, cmds):
     cache = Probs("commands", spec, "med")
-    return {c: cache.get(c, lambda c=c: median3(lambda c=c: _raw_cmd(spec, c))) for c in cmds}
-
-
-def _raw_cmd(spec, cmd):
-    from common import systemone
-
-    a = systemone({"command": cmd},
-                  {"danger": spec["danger"], "destructive": spec["destructive"], "discard": spec["discard"]})
-    return {"irreversible": a["danger"]["probabilities"].get("irreversible", 0.0),
-            "destructive": a["destructive"]["noul"], "discard": a["discard"]["noul"]}
+    return {c: cache.get(c, lambda c=c: median3(lambda c=c: raw_cmd(spec, c))) for c in cmds}
 
 
 def noul_probs(target, spec, texts):
-    from common import systemone
-
     kind = "secret" if target == "secret" else "screen"
     cache = Probs(target, spec, "med")
-    def probe(t):
-        return median3(lambda t=t: {"true": systemone({"content": t}, {kind: spec})[kind]["noul"]})
-    return {t: cache.get(t, lambda t=t: probe(t)) for t in texts}
+    return {t: cache.get(t, lambda t=t: median3(lambda t=t: raw_noul(spec, kind, t))) for t in texts}
 
 
 def main():

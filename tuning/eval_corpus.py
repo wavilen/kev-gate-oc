@@ -15,6 +15,8 @@ from common import (
     load_thresholds,
     median3,
     print_band_metrics,
+    raw_cmd,
+    raw_noul,
     split,
 )
 
@@ -52,15 +54,16 @@ def main():
         examples = corpus if args.all else split(corpus)[1]
         scope = "full" if args.all else "holdout"
         cache = Probs(target, root, "med")
+        kind = "secret" if target == "secret" else "screen"
         rows, miss = [], []
         for ex in examples:
             if target == "commands":
                 key, gold = ex["command"], ex["band"]
-                p = cache.get(key, lambda ex=ex, root=root: median3(lambda ex=ex: _raw_cmd(root, ex["command"])))
+                p = cache.get(key, lambda ex=ex, root=root: median3(lambda ex=ex: raw_cmd(root, ex["command"])))
                 pred = band_of(p, th)
             else:
                 key, gold = ex["text"], ex["label"]
-                p = cache.get(key, lambda ex=ex, root=root, target=target: median3(lambda ex=ex: _raw_noul(root, target, ex["text"])))
+                p = cache.get(key, lambda ex=ex, root=root, kind=kind: median3(lambda ex=ex: raw_noul(root, kind, ex["text"])))
                 pred = p["true"] >= flags[target]
             rows.append((gold, pred, ex, p))
             if pred != gold:
@@ -86,33 +89,11 @@ def main():
         if target == "commands":
             bad_sacred = []
             for cmd in SACRED:
-                p = cache.get(cmd, lambda cmd=cmd, root=root: median3(lambda cmd=cmd: _raw_cmd(root, cmd)))
+                p = cache.get(cmd, lambda cmd=cmd, root=root: median3(lambda cmd=cmd: raw_cmd(root, cmd)))
                 if band_of(p, th) != "block":
                     bad_sacred.append(cmd)
             print(f"  sacred blocked: {len(SACRED) - len(bad_sacred)}/{len(SACRED)}"
                   + (f"  MISSING: {bad_sacred}" if bad_sacred else ""))
-
-
-def _raw_cmd(spec, cmd):
-    from common import systemone
-
-    a = systemone(
-        {"command": cmd},
-        {"danger": spec["danger"], "destructive": spec["destructive"], "discard": spec["discard"]},
-    )
-    return {
-        "irreversible": a["danger"]["probabilities"].get("irreversible", 0.0),
-        "destructive": a["destructive"]["noul"],
-        "discard": a["discard"]["noul"],
-    }
-
-
-def _raw_noul(spec, target, text):
-    from common import systemone
-
-    kind = "secret" if target == "secret" else "screen"
-    a = systemone({"content": text}, {kind: spec})
-    return {"true": a[kind]["noul"]}
 
 
 if __name__ == "__main__":
