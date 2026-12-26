@@ -92,9 +92,12 @@ aimed at the agent. A hit **prepends** a `[kev-screen]` banner (advisory only, n
 ### Code-Mode gate
 
 The `execute` tool's script is clue-screened and forces an agent-mediated confirm on a danger-clue match —
-never auto-blocked on regex alone. Inner tool calls made from Code Mode arrive under their real tool name and
-are gated like direct calls. Legacy `ctx_execute`/`ctx_batch` names are kept for compatibility (harmless if
-absent).
+never auto-blocked on regex alone. Scripts whose only side effects flow through allowlisted
+memory/journal/classifier tools (`memory_*`, `journal_*`, `ask_kev`, `classify`) and that contain no
+dangerous primitives are statically exempt — descriptive payloads (docs, memory values mentioning security
+topics) no longer trip the clue screen. Inner tool calls made from Code Mode arrive under their real tool
+name and are gated like direct calls. Legacy `ctx_execute`/`ctx_batch` names are kept for compatibility
+(harmless if absent).
 
 ### ask_kev tool
 
