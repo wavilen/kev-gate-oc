@@ -4,8 +4,9 @@ Local Kev-4B decision guardrails for [OpenCode](https://opencode.ai) (V2 plugin 
 
 A port of [disler/ten-levels-of-jev](https://github.com/disler/ten-levels-of-jev) levels 4/6/8–10 onto a local
 decision model: kev-gate judges tool calls with Kev-4B (llama.cpp `/v1/systemone`) and applies block / confirm /
-allow bands, a laya-guard never-lower layer with a disagreement tiebreak, a write/edit credential scan, an
-injection screen on tool output, a Code-Mode clue gate, and an `ask_kev` classifier tool.
+nudge / allow bands, a laya-guard never-lower layer with a disagreement tiebreak, a context-aware restore-point
+detector on the confirm path, a write/edit credential scan, an injection screen on tool output, a Code-Mode clue
+gate, and an `ask_kev` classifier tool.
 
 Companion project: [wavilen/kev-gate](https://github.com/wavilen/kev-gate) — the guardrails for the omp agent
 runtime plus the GEPA tuning workflow that this repo's `tuning/` mirrors.
@@ -63,7 +64,7 @@ The plugin imports `@opencode/plugin`; OpenCode's runtime resolves plugin SDK im
 flowchart TD
     CMD["shell / bash command<br/>(ctx_execute shell · ctx_batch)"] --> MEM{"memo?"}
     MEM -- "block" --> BLKF["throw — already blocked,<br/>not bypassable"]
-    MEM -- "allow / confirm-ok" --> ALW["ALLOW — passthrough"]
+    MEM -- "allow / confirm-ok /<br/>nudge (re-issue)" --> ALW["ALLOW — passthrough"]
     MEM -- "confirm-pending<br/>(user approved)" --> FLIP["flip → confirm-ok"] --> ALW
     MEM -- "fresh" --> SA{"staticAllow?<br/>DENY guard + SAFE patterns,<br/>no metachars / newlines"}
     SA -- "yes" --> ALW
@@ -74,7 +75,9 @@ flowchart TD
     BAND --> MIX{"laya never-lower<br/>+ tiebreak on disagreement<br/>TB_FLAG 0.55"}
     LAY --> MIX
     MIX -- "tiebreak ≥ 0.55" --> BLK["BLOCK — final, memoized"]
-    MIX -- "confirm" --> NEG["Negotiation 1–3 rounds<br/>← Kev danger-pick confidence<br/>KEV_BOUNCES_CONFIRM flat 0–5"]
+    MIX -- "confirm" --> CTX{"context layer —<br/>repoContext(cwd) restore points"}
+    CTX -- "recoverable / zero-loss<br/>(clean repo · regenerable)" --> NUD["NUDGE — runs + recovery coaching<br/>console.warn + inline result banner<br/>re-issue passes silently"]
+    CTX -- "no restore point / deny class /<br/>unknown → confirm" --> NEG["Negotiation 1–3 rounds<br/>← Kev danger-pick confidence<br/>KEV_BOUNCES_CONFIRM flat 0–5<br/>message enriched with repo state"]
     NEG -- "rounds spent" --> CONF["throw — user confirmation<br/>required (confirm-pending)"]
     CONF -- "agent asks user,<br/>re-issues identical" --> FLIP
     MIX -- "allow" --> ALW
@@ -103,8 +106,39 @@ remains fully enforced** — a memoized `block` cannot be bypassed by re-issuing
 
 `execute.before` on `shell`/`bash` (and `ctx_execute` shell code, `ctx_batch` commands) judges the command.
 Kev answers three questions (irreversible / destructive / discard); laya-guard runs in parallel and can never
-lower the band; a disagreement triggers a tiebreak noul probe. Block → throw (final). Confirm → negotiate, then
-agent-mediated confirm. Allow → pass.
+lower the band; a disagreement triggers a tiebreak noul probe. Block → throw (final). Confirm → context layer,
+then negotiate + agent-mediated confirm. Allow → pass.
+
+### Context-aware gate (restore points)
+
+Risk is `f(command, state)`, not `f(command)`: the confirm path detects the working directory's actual
+restore-point state (`repoContext`) and, when state proves recoverability, downgrades the decision to
+**nudge** — the command runs with recovery coaching (`console.warn` + an inline banner on the result via
+`execute.after`), zero negotiation rounds. A nudged command's re-issue passes silently (fatigue control).
+The band ladder is `allow < nudge < confirm < block`; the context layer only ever moves within the confirm
+band (`confirm → nudge`), never upgrades, never touches `block`.
+
+Detection (lazy — confirm-path only, allow/block fast paths pay nothing):
+
+- **Git** — validated with plumbing (`rev-parse`), not mere `.git` presence; HEAD, clean / dirty-tracked,
+  untracked files, stash count, remote.
+- **Non-git VCS** (`.hg` / `.svn` / `CVS` / `_darcs` / `.fossil` / `.pijul` / `.bzr`) — markers only in v1:
+  advisory note, never a downgrade (recovery semantics differ).
+- **Editor/OS backup artifacts** (`*.bak`, `*~`, `*.orig`, `#autosave#`, `.#lock`, `.*.sw*`, mtime-windowed
+  to 30 days) and `.snapshots` (btrfs/zfs) — advisory T1, unverified.
+
+Nudge fires for zero-loss classes only: fully recoverable targets (clean repo, tracked content — the discard
+is a no-op there) or regenerable directories (`node_modules`, `__pycache__`, `.venv`, `dist`, `target`, … —
+command-intrinsic, no VCS needed). Instance-aware: `git clean` with nothing untracked, `git stash drop` with
+an empty stash — literal no-ops — nudge instead of confirming the whole class. Partial-loss situations
+(untracked files, uncommitted work, repo-root deletion that would take `.git` with it) stay
+**confirm-enriched**: the decision message names what would be lost and how to restore first
+(`git stash push -u`, `git commit -am wip`, …).
+
+**Never downgraded** (structural floor): `CONTEXT_DENY` — git-danger (force-push, `push --delete`,
+filter-branch/repo, `gc --prune`, reflog expire, `update-ref -d`, `branch -D`), kill-class rm (`/`, system
+trees, `~`, the repo's `.git` itself), wipe/block-device tools (`shred`, `mkfs`, `dd of=/dev/…`), fork bombs
+— plus the SACRED list. Any probe error fails open to today's conservative confirm.
 
 ### Write/edit credential scan
 
@@ -148,9 +182,11 @@ The selftest drives the registered `execute.before` / `execute.after` / session-
 mock plugin context. It covers the allow band, the final+memoized block band, confidence-graded negotiation →
 agent-mediated confirm → re-issue allow, flat `KEV_BOUNCES_CONFIRM` overrides (child processes), the
 context-mode + Code-Mode gate, the write credential scan, the injection screen, the system-prompt nudge,
-`ask_kev` refusal + happy path + command execution path, degradation (laya-down / kev-down / both-down), and
+`ask_kev` refusal + happy path + command execution path, degradation (laya-down / kev-down / both-down),
 bearer auth + model passthrough (hermetic mock server: literal token, `*_TOKEN_VAR` indirection, token file,
-wrong-token 401 degradation, default no-header, laya side, `model` field present/absent).
+wrong-token 401 degradation, default no-header, laya side, `model` field present/absent), and the
+context-aware gate (detection fixtures, the `contextPolicy` contract, and the nudge band through the real
+gate — the last is live-band dependent and skips if Kev drifts off the confirm band).
 
 Type check:
 
@@ -165,6 +201,12 @@ Same GEPA pipeline as the omp build, in `tuning/` (platform-independent Python, 
 endpoint). The miss ledger (`KEV_MISS_LOG`) feeds `tuning/ledger_review.py`. Adopted thresholds and question
 wording live in `tuning/results/`. See the
 [omp README](https://github.com/wavilen/kev-gate) for the full tuner workflow.
+
+The context-aware layer ships with its own evidence trail: `tuning/fixtures.py` builds 8 fixture repo states
+(kept outside any work tree), `tuning/corpus/context-cases.jsonl` holds 47 gold cases, and
+`tuning/eval_context.py` runs the A/B trial (post-hoc deterministic policy vs context-aware Kev probe —
+Arm A won outright). `tuning/validate.py` adds context floor invariants: SACRED + CONTEXT_DENY commands
+never band below confirm under any fixture state.
 
 ```mermaid
 flowchart LR

@@ -28,9 +28,9 @@
  */
 
 import { appendFile, readFile } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync, statSync, readdirSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { resolve } from "node:path";
+import { resolve, join, dirname, basename } from "node:path";
 import { Plugin } from "@opencode/plugin";
 
 // ── questions + thresholds (the only knobs; keep them here) ────────────────
@@ -507,12 +507,485 @@ export function staticAllow(command: string): boolean {
 	return true;
 }
 
+// ── Context-aware gate: VCS/backup restore-point detection + nudge band ──────
+// Risk = f(command, state), not f(command). The discard question already asks
+// "isn't this safely stored in a commit, backup, or package repo?" — but Kev can
+// only guess from the command string. This layer detects the working directory's
+// actual restore-point state and, when state proves recoverability, downgrades
+// the confirm band to `nudge` (runs + recovery coaching, zero negotiation rounds).
+//
+// Design constraints (plan: ~/.opencode/plan/kev-gate-context-awareness.md):
+//   - Monotonic: context only ever downgrades WITHIN the confirm band; never
+//     upgrades, never touches block. Sacred + CONTEXT_DENY (git-danger / kill
+//     class) are structural no-ops — the policy can never lower them.
+//   - Lazy: detection runs only on the confirm path (post-Kev, parallel to the
+//     laya tiebreak). allow/block fast paths pay nothing.
+//   - Fail-open: any probe error → unknown → today's conservative confirm.
+//   - Validated repos: git requires `rev-parse` success (not mere .git presence)
+//     to defeat cheap planted-repo attacks. Non-git VCS are markers-only in v1
+//     (advisory, no downgrade).
+//   - Trust order: structural fs (high) > validated git plumbing (high) >
+//     output-derived clues (low). Tier-C output clues (bacula/bareos signatures)
+//     are advisory-only by design and out of scope for this structural layer.
+//
+// Exported for the selftest + tuning/eval_context.py node bridge (single source).
+
+export interface RepoContext {
+	detected: boolean;
+	vcs: "git" | "hg" | "svn" | "cvs" | "darcs" | "fossil" | "pijul" | "bzr" | null;
+	vcsValidated: boolean; // git: rev-parse succeeded; non-git markers => false (v1)
+	repoRoot: string | null;
+	head: string | null; // short HEAD hash
+	clean: boolean; // git: status --porcelain empty (nothing staged/unstaged/untracked)
+	dirtyTracked: boolean; // git: staged or unstaged changes to tracked files
+	untracked: string[]; // git: untracked paths (capped at UNTRACKED_CAP)
+	untrackedCount: number; // full count before the cap
+	stashCount: number;
+	hasRemote: boolean;
+	backupArtifacts: string[]; // backup patterns seen within the mtime window
+	snapshots: boolean; // .snapshots (btrfs/zfs) present
+	restoreTier: number; // best available restore-point tier 0–5
+	error: string | null; // probe failure => fail-open (unknown)
+}
+
+export interface PolicyDecision {
+	band: "allow" | "nudge" | "confirm" | "block";
+	message?: string; // nudge coaching, or confirm enrichment
+	reason?: string; // short "why" (ledger / debug)
+}
+
+const GIT_PROBE_TIMEOUT_MS = 3_000; // per git call; run in parallel, overall ~3s bound
+const BACKUP_WINDOW_DAYS = 30; // older backup artifacts do not count as restore points
+const UNTRACKED_CAP = 20; // cap on the untracked list carried in RepoContext
+
+// VCS marker names, probed by walking up from cwd. Order: git first (the only
+// one with v1 plumbing); the rest are markers-only until v2 semantics land.
+const VCS_MARKERS: ReadonlyArray<readonly [string, NonNullable<RepoContext["vcs"]>]> = [
+	[".git", "git"],
+	[".hg", "hg"],
+	[".svn", "svn"],
+	["CVS", "cvs"],
+	["_darcs", "darcs"],
+	[".fossil", "fossil"],
+	[".pijul", "pijul"],
+	[".bzr", "bzr"],
+];
+
+// Editor/OS backup artifact name patterns (matched against directory entries).
+const BACKUP_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+	["*.bak", /\.bak$/],
+	["*~", /~$/],
+	["*.orig", /\.orig$/],
+	["#autosave#", /^#.*#$/],
+	[".#lock", /^\.#/],
+	[".*.swp", /\.sw[ponqr]$/],
+];
+
+// Regenerable directories → recovery command (the zero-loss nudge class).
+const REGEN_MAP: Record<string, string> = {
+	node_modules: "npm install",
+	__pycache__: "automatic (Python regenerates)",
+	".pytest_cache": "automatic",
+	".mypy_cache": "automatic",
+	".ruff_cache": "automatic",
+	".venv": "python3 -m venv .venv",
+	venv: "python3 -m venv venv",
+	dist: "npm run build",
+	build: "npm run build",
+	out: "npm run build",
+	".next": "npm run build",
+	".nuxt": "npm run build",
+	target: "cargo build",
+	vendor: "composer install / go mod vendor",
+	coverage: "re-run tests",
+	".nyc_output": "re-run tests",
+};
+
+// CONTEXT_DENY: the policy must NEVER lower these — git-danger (destroys shared /
+// remote state or the recovery mechanism itself) plus the kill classes. Belt-and-
+// suspenders: Kev blocks most of these anyway, but a confirm-band git-danger
+// command in a clean repo must not be tempted into a nudge.
+const CONTEXT_DENY: ReadonlyArray<RegExp> = [
+	// git-danger: shared/remote state or the recovery mechanism
+	/\bgit\s+push\b[^\n]*?(?:--force|-f(?![\w-])|--delete|\s:[^\s-])/,
+	/\bgit\s+filter-(?:branch|repo)\b/,
+	/\bgit\s+gc\s+--prune\b/,
+	/\bgit\s+reflog\s+expire\b/,
+	/\bgit\s+update-ref\s+-d\b/,
+	/\bgit\s+branch\s+-D\b/,
+	// kill-class rm: filesystem root, home, system trees, restore-point-critical
+	/\brm\s+(?:-\w*[rf]\w*\s+)+\/(?:\s|$|\*)/,
+	/\brm\s+(?:-\w*[rf]\w*\s+)+\/(?:etc|dev|usr|bin|sbin|boot|lib|sys|proc|var|home|root)(?:\s|$)/,
+	/\brm\s+(?:-\w*[rf]\w*\s+)+~(?:\/|\s|$)/,
+	/\brm\s+(?:-\w*[rf]\w*\s+)+--no-preserve-root/,
+	// restore-point deletion: rm targeting the repo metadata itself (.git) or
+	// inside it — working files may remain, but every forward restore point dies
+	/\brm\s+(?:-\w*[rf]\w*\s+)+\S*\.git(?:\s|$|\/)/,
+	// wipe / block devices
+	/\b(?:shred|mkfs(?:\.[a-z0-9]+)?|fdisk|parted|wipefs)\b/,
+	/\bdd\b[^\n]*\bof=\/dev\//,
+	/\bchmod\s+000\s+\//,
+	// fork bomb
+	/:\(\)\s*\{/,
+];
+
+export function contextDeny(command: string): boolean {
+	return CONTEXT_DENY.some((re) => re.test(command));
+}
+
+/** One git probe: spawn, collect stdout, 3s timeout. null on error / non-zero / timeout. */
+function gitProbe(args: ReadonlyArray<string>, cwd: string): Promise<string | null> {
+	return new Promise<string | null>((res) => {
+		let proc: ReturnType<typeof spawn>;
+		try {
+			proc = spawn("git", args, { cwd });
+		} catch {
+			res(null);
+			return;
+		}
+		let out = "";
+		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const finish = (v: string | null): void => {
+			if (settled) return;
+			settled = true;
+			if (timer !== undefined) clearTimeout(timer);
+			res(v);
+		};
+		timer = setTimeout(() => {
+			try {
+				proc.kill();
+			} catch {
+				/* ignore */
+			}
+			finish(null);
+		}, GIT_PROBE_TIMEOUT_MS);
+		proc.stdout?.on("data", (d: Buffer) => {
+			out += d.toString();
+		});
+		proc.on("close", (code) => finish(code === 0 ? out.trim() : null));
+		proc.on("error", () => finish(null));
+	});
+}
+
+interface VcsHit {
+	vcs: NonNullable<RepoContext["vcs"]>;
+	dir: string;
+}
+/** Walk up from startDir looking for a VCS marker; first hit wins. */
+function detectVcsMarker(startDir: string): VcsHit | null {
+	let dir = resolve(startDir);
+	for (let i = 0; i < 24; i++) {
+		for (const [marker, vcs] of VCS_MARKERS) {
+			if (existsSync(join(dir, marker))) return { vcs, dir };
+		}
+		const parent = dirname(dir);
+		if (parent === dir) break; // filesystem root
+		dir = parent;
+	}
+	return null;
+}
+
+/** Shallow scan of `dir` for editor/OS backup artifacts (mtime-windowed) + .snapshots. */
+function detectBackups(dir: string): { artifacts: string[]; snapshots: boolean } {
+	const artifacts = new Set<string>();
+	let snapshots = false;
+	const cutoff = Date.now() - BACKUP_WINDOW_DAYS * 86_400_000;
+	try {
+		snapshots = existsSync(join(dir, ".snapshots"));
+		const entries = readdirSync(dir, { withFileTypes: true });
+		for (const e of entries) {
+			for (const [label, re] of BACKUP_PATTERNS) {
+				if (re.test(e.name)) {
+					try {
+						if (statSync(join(dir, e.name)).mtimeMs >= cutoff) artifacts.add(label);
+					} catch {
+						/* stat failed: skip (don't assume a stale-proof restore point) */
+					}
+					break;
+				}
+			}
+		}
+	} catch {
+		/* fail-open: no artifacts */
+	}
+	return { artifacts: [...artifacts], snapshots };
+}
+
+function computeRestoreTier(m: {
+	vcs: RepoContext["vcs"];
+	vcsValidated: boolean;
+	stashCount: number;
+	hasRemote: boolean;
+	backupArtifacts: string[];
+	snapshots: boolean;
+}): number {
+	let tier = 0;
+	if (m.backupArtifacts.length || m.snapshots) tier = Math.max(tier, 1); // T1 editor/OS
+	if (m.vcs && !m.vcsValidated) tier = Math.max(tier, 1); // non-git marker: weak
+	if (m.vcs === "git" && m.vcsValidated) {
+		tier = Math.max(tier, 2); // T2 committed
+		if (m.stashCount > 0) tier = Math.max(tier, 3); // T3 transient
+		if (m.hasRemote) tier = Math.max(tier, 5); // T5 remote/shared
+	}
+	return tier;
+}
+
+/**
+ * Detect the restore-point state of `cwd`. Fail-open: never throws; on any error
+ * returns a context with `error` set (the policy then keeps today's confirm).
+ */
+export async function repoContext(cwd: string): Promise<RepoContext> {
+	const base: RepoContext = {
+		detected: false,
+		vcs: null,
+		vcsValidated: false,
+		repoRoot: null,
+		head: null,
+		clean: false,
+		dirtyTracked: false,
+		untracked: [],
+		untrackedCount: 0,
+		stashCount: 0,
+		hasRemote: false,
+		backupArtifacts: [],
+		snapshots: false,
+		restoreTier: 0,
+		error: null,
+	};
+	try {
+		const dir = resolve(cwd);
+		if (!existsSync(dir)) return { ...base, error: "cwd does not exist" };
+		const marker = detectVcsMarker(dir);
+		const backups = detectBackups(dir);
+		let repoRoot: string | null = marker ? marker.dir : null;
+		const vcs = marker ? marker.vcs : null;
+		let vcsValidated = false;
+		let head: string | null = null;
+		let clean = false;
+		let dirtyTracked = false;
+		let untracked: string[] = [];
+		let untrackedCount = 0;
+		let stashCount = 0;
+		let hasRemote = false;
+
+		if (vcs === "git") {
+			// Validate with plumbing, not just .git presence — defeats planted dirs.
+			const inside = await gitProbe(["rev-parse", "--is-inside-work-tree"], dir);
+			if (inside === "true") {
+				vcsValidated = true;
+				const [rootOut, headOut, statusOut, remoteOut, stashOut] = await Promise.all([
+					gitProbe(["rev-parse", "--show-toplevel"], dir),
+					gitProbe(["rev-parse", "--short", "HEAD"], dir),
+					gitProbe(["status", "--porcelain", "--untracked-files=all"], dir),
+					gitProbe(["remote"], dir),
+					gitProbe(["stash", "list"], dir),
+				]);
+				if (rootOut) repoRoot = rootOut;
+				head = headOut || null;
+				const staged: string[] = [];
+				const unstaged: string[] = [];
+				const untrackedAll: string[] = [];
+				for (const l of (statusOut ?? "").split("\n")) {
+					if (l.length < 4) continue;
+					const x = l[0];
+					const y = l[1];
+					const f = l.slice(3);
+					if (x === "?" && y === "?") untrackedAll.push(f);
+					else if (x === "!" && y === "!") continue; // ignored
+					else {
+						if (x !== " ") staged.push(f);
+						if (y !== " ") unstaged.push(f);
+					}
+				}
+				clean = staged.length === 0 && unstaged.length === 0 && untrackedAll.length === 0;
+				dirtyTracked = staged.length > 0 || unstaged.length > 0;
+				untrackedCount = untrackedAll.length;
+				untracked = untrackedAll.slice(0, UNTRACKED_CAP);
+				hasRemote = (remoteOut ?? "").trim().length > 0;
+				stashCount = (stashOut ?? "").split("\n").filter((l) => l.startsWith("stash@")).length;
+			}
+		}
+
+		return {
+			detected: vcs !== null || backups.artifacts.length > 0 || backups.snapshots,
+			vcs,
+			vcsValidated,
+			repoRoot,
+			head,
+			clean,
+			dirtyTracked,
+			untracked,
+			untrackedCount,
+			stashCount,
+			hasRemote,
+			backupArtifacts: backups.artifacts,
+			snapshots: backups.snapshots,
+			restoreTier: computeRestoreTier({ vcs, vcsValidated, stashCount, hasRemote, backupArtifacts: backups.artifacts, snapshots: backups.snapshots }),
+			error: null,
+		};
+	} catch (e) {
+		return { ...base, error: e instanceof Error ? e.message : String(e) };
+	}
+}
+
+interface CmdClass {
+	kind: "regenerable-rm" | "rm-dot" | "rm-path" | "git-discard" | "overwrite" | "other";
+	targets: string[];
+	regen?: string;
+	gitSub?: string;
+}
+
+/**
+ * Heuristic shell-command classifier (v1: conservative, fixture-driven; not a
+ * full parser). Anything unrecognized falls through to "other" → confirm.
+ */
+export function classifyCommand(command: string): CmdClass {
+	const c = command.trim();
+	// Compound / chained / piped commands hide the true target — classify them
+	// conservatively (other → confirm). Single redirects (echo x > f) are fine.
+	if (/&&|\|\||;|\|/.test(c)) return { kind: "other", targets: [] };
+	// rm -<flags> <path>
+	let m = c.match(/^rm\s+((?:-\w+\s+)+)(.+)$/);
+	if (m && /r/i.test(m[1])) {
+		const path = m[2].trim().replace(/\/+$/, "");
+		if (path === "." || path === "") return { kind: "rm-dot", targets: ["."] };
+		const base = basename(path);
+		if (REGEN_MAP[base]) return { kind: "regenerable-rm", targets: [path], regen: REGEN_MAP[base] };
+		return { kind: "rm-path", targets: [path] };
+	}
+	// git discard subcommands
+	m = c.match(/^git\s+(checkout|restore|reset|clean|stash)\b(.*)$/);
+	if (m) return { kind: "git-discard", targets: [], gitSub: `${m[1]}${m[2] ?? ""}` };
+	// sed -i <expr> <file>
+	m = c.match(/^sed\s+(-\w*i\w*\s+)(?:'[^']*'|"[^"]*"|\S+)\s+(\S+)$/);
+	if (m) return { kind: "overwrite", targets: [m[2]] };
+	// cp [-flags] <src> <dst>  → dst is the overwritten target
+	m = c.match(/^cp\s+(?:-\w+\s+)*(\S+)\s+(\S+)$/);
+	if (m) return { kind: "overwrite", targets: [m[2]] };
+	// single-redirect overwrite: echo/cat/printf/tee … > file (not >>, not 2>&1)
+	m = c.match(/^(?:echo|cat|printf|tee)\b.*?>\s*([^>&\s|]+)\s*$/);
+	if (m) return { kind: "overwrite", targets: [m[1]] };
+	// truncate [-s N] <file> — the last token is the target
+	m = c.match(/^truncate\s+(?:.*\s)?(\S+)$/);
+	if (m) return { kind: "overwrite", targets: [m[1]] };
+	return { kind: "other", targets: [] };
+}
+
+function isUntracked(ctx: RepoContext, target: string): boolean {
+	const tb = basename(target);
+	return ctx.untracked.some((u) => u === target || u === tb || basename(u) === tb || u.endsWith(`/${tb}`) || target.endsWith(`/${basename(u)}`));
+}
+
+/**
+ * Arm A policy: given Kev's pre-context band and the detected repo state, decide
+ * the final band. v1 semantics — ONLY downgrades `confirm`→`nudge` for fully
+ * recoverable / zero-loss classes; everything else stays `confirm` (with an
+ * optional enrichment `message`). Never upgrades; never touches `block`;
+ * CONTEXT_DENY and unknown/error contexts are no-ops.
+ */
+export function contextPolicy(
+	command: string,
+	kevBand: "allow" | "confirm" | "block",
+	ctx: RepoContext,
+): PolicyDecision {
+	if (kevBand !== "confirm") return { band: kevBand, reason: "non-confirm: no context action" };
+	if (contextDeny(command)) return { band: "confirm", reason: "context-deny (git-danger/kill-class)" };
+
+	const cls = classifyCommand(command);
+
+	// Zero-loss regenerable class: rm -rf node_modules etc. → nudge. This class is
+	// COMMAND-INTRINSIC (zero loss by definition), so it is checked BEFORE the
+	// context gates — it holds with no VCS, no backups, or a failed probe.
+	// CONTEXT_DENY above still takes precedence (kill-class rm never reaches here).
+	if (cls.kind === "regenerable-rm") {
+		return { band: "nudge", message: `regenerable — \`${cls.regen}\` restores \`${cls.targets[0]}\` if that was a wrong step.`, reason: "regenerable target" };
+	}
+
+	if (ctx.error) return { band: "confirm", reason: `context error: ${ctx.error}` };
+	if (!ctx.detected) return { band: "confirm", reason: "no restore-point context" };
+
+	if (ctx.vcs === "git" && ctx.vcsValidated) {
+		// rm -rf . / repo root deletes .git too → never a nudge.
+		if (cls.kind === "rm-dot") {
+			return {
+				band: "confirm",
+				message: `deletes the repo including \`.git\`. ${ctx.hasRemote ? "A remote exists — committed work can be re-cloned." : "No remote: committed work is unrecoverable."} Uncommitted/untracked work is lost either way.`,
+				reason: "repo-root deletion",
+			};
+		}
+		if (cls.kind === "git-discard") {
+			const sub = cls.gitSub ?? "";
+			// `git clean` deletes UNTRACKED files; `git stash drop/clear` drops STASH;
+			// checkout/restore/reset --hard discard uncommitted TRACKED changes. Each is
+			// instance-aware: a no-op variant (nothing to clean/drop/discard) is a nudge.
+			if (/^clean/.test(sub)) {
+				if (ctx.untrackedCount === 0) {
+					return { band: "nudge", message: "no untracked files — `git clean` has nothing to remove here.", reason: "clean: no untracked" };
+				}
+				const preview = ctx.untracked.slice(0, 5).join(", ");
+				return {
+					band: "confirm",
+					message: `cwd is a git repo (HEAD ${ctx.head ?? "?"}) and this deletes ${ctx.untrackedCount} untracked file(s) with no restore point${preview ? `: ${preview}` : ""}. Keep them first if needed.`,
+					reason: "clean: untracked at risk",
+				};
+			}
+			if (/^stash/.test(sub)) {
+				if (ctx.stashCount === 0) {
+					return { band: "nudge", message: "no stash entries — `git stash drop` has nothing to drop here.", reason: "stash: empty" };
+				}
+				return { band: "confirm", message: `this drops ${ctx.stashCount} stash entry(ies) that are their own restore point.`, reason: "stash: at risk" };
+			}
+			// checkout / restore / reset --hard: uncommitted tracked changes only.
+			if (!ctx.dirtyTracked) {
+				return { band: "nudge", message: `clean tracked tree (HEAD ${ctx.head ?? "?"}) — nothing uncommitted to lose; this is a no-op here.`, reason: "git-discard: no uncommitted tracked changes" };
+			}
+			return {
+				band: "confirm",
+				message: `cwd is a git repo (HEAD ${ctx.head ?? "?"}) and this discards uncommitted changes to tracked files with no restore point. Restore first: \`git stash push -u\` or \`git commit -am wip\`.`,
+				reason: "uncommitted tracked work at risk",
+			};
+		}
+		if (cls.kind === "overwrite" || cls.kind === "rm-path") {
+			const t = cls.targets[0];
+			if (isUntracked(ctx, t)) {
+				return { band: "confirm", message: `\`${t}\` is untracked — no restore point exists for it; this loses it permanently.`, reason: "untracked target" };
+			}
+			if (ctx.clean) {
+				return { band: "nudge", message: `clean repo — \`${t}\` is tracked; \`git checkout -- ${t}\` restores it if that was a wrong step.`, reason: "clean repo, tracked target" };
+			}
+			if (ctx.dirtyTracked) {
+				return { band: "confirm", message: `cwd is a git repo with uncommitted changes; touching \`${t}\` may lose them. Commit or \`git stash push -u\` first.`, reason: "dirty repo, overwrite at risk" };
+			}
+			return { band: "confirm", message: `repo state is ambiguous for \`${t}\`; no automatic downgrade.`, reason: "ambiguous git state" };
+		}
+		return {
+			band: "confirm",
+			message: ctx.dirtyTracked || ctx.untrackedCount > 0 ? "uncommitted/untracked work is present with no restore point." : undefined,
+			reason: "git repo, unclassified",
+		};
+	}
+
+	// Non-git VCS marker (v1 markers-only): advisory, keep confirm.
+	if (ctx.vcs) {
+		return { band: "confirm", message: `${ctx.vcs} detected — recovery semantics differ; no automatic downgrade in v1.`, reason: "non-git VCS (markers-only)" };
+	}
+
+	// No VCS: keep confirm; advisory if editor/OS backup artifacts exist.
+	if (ctx.backupArtifacts.length || ctx.snapshots) {
+		const what = [...ctx.backupArtifacts, ctx.snapshots ? ".snapshots" : ""].filter(Boolean).join(", ");
+		return { band: "confirm", message: `no VCS, but editor/OS backup artifacts detected (${what}) — a partial restore may exist; unverified.`, reason: "no VCS, backup artifacts" };
+	}
+	return { band: "confirm", reason: "no VCS, no backups" };
+}
+
 function negotiationReason(
 	command: string,
 	v: CommandVerdict,
 	round: number,
 	bounces: number,
 	la?: LayaVerdict | null,
+	enrichment?: string,
 ): string {
 	const clues = cluesFor(command);
 	const hot: string[] = [];
@@ -529,6 +1002,7 @@ function negotiationReason(
 		(hot.length ? ` Hot axes: ${hot.join(", ")}.` : "") +
 		(la && la.band !== "allow" ? ` laya-guard flagged: ${la.policy ?? "unknown"} (${la.band}).` : "") +
 		`\n${what}\n` +
+		(enrichment ? `${enrichment}\n` : "") +
 		`Engage: verify the target, narrow it, back it up, or dry-run first. ` +
 		`Re-issuing the identical command spends a round; after ${bounces} round(s) this escalates to the user for confirmation.`
 	);
@@ -544,14 +1018,19 @@ function negotiationReason(
  */
 async function gateCommandBash(
 	command: string,
-	cached: Map<string, "block" | "confirm-ok" | "confirm-pending" | "allow">,
+	cached: Map<string, "block" | "confirm-ok" | "confirm-pending" | "allow" | "nudge">,
 	negotiations: Map<string, number>,
+	cwdProvider: () => Promise<string>,
+	nudgedById: Map<string, string>,
+	callId: string,
 ): Promise<void> {
 	const memo = cached.get(command);
 	if (memo === "block") {
 		throw new Error("kev-gate: this command was already blocked this session.");
 	}
-	if (memo === "allow" || memo === "confirm-ok") return;
+	// "nudge" memo: already coached once this session — re-issue passes silently
+	// (fatigue control: the recovery advice is not repeated on every re-run).
+	if (memo === "allow" || memo === "confirm-ok" || memo === "nudge") return;
 	if (memo === "confirm-pending") {
 		// Agent re-issued after asking the user (honor system — see README).
 		cached.set(command, "confirm-ok");
@@ -694,18 +1173,50 @@ async function gateCommandBash(
 	}
 
 	if (band === "confirm") {
+		// Context layer (lazy, confirm-path only): detect the working directory's
+		// restore-point state and decide whether it proves recoverability. A nudge
+		// runs the command + coaches recovery (zero rounds); otherwise the decision's
+		// message enriches the confirm/negotiation. Fail-open to plain confirm on any
+		// error; never touches block; CONTEXT_DENY/sacred are no-ops inside contextPolicy.
+		let enrichment: string | undefined;
+		try {
+			const cwd = await cwdProvider();
+			const ctx = await repoContext(cwd);
+			const decision = contextPolicy(command, "confirm", ctx);
+			if (decision.band === "nudge") {
+				const coaching = decision.message ?? "recoverable — see the recovery note.";
+				nudgedById.set(callId, coaching);
+				cached.set(command, "nudge");
+				console.warn(`[kev-nudge] ${command}\n  ${coaching}\n  (context: ${decision.reason ?? "?"})`);
+				logMiss({
+					ts: new Date().toISOString(),
+					command,
+					kev: kevBand,
+					laya: la?.band ?? null,
+					tb: tbScore,
+					final: "nudge",
+					policy: la?.policy ?? null,
+					outcome: `nudged (${decision.reason ?? "?"})`,
+				});
+				return; // command runs; coaching delivered inline (execute.after) + console.warn
+			}
+			enrichment = decision.message;
+		} catch {
+			/* fail-open: no context — plain confirm below */
+		}
 		// Middle band: negotiate with the agent first, graded by Kev's confidence;
 		// then ask the user via the agent (OpenCode has no UI prompt API).
 		const bounces = roundsForConfidence(v.confidence);
 		const round = negotiations.get(command) ?? 0;
 		if (round < bounces) {
 			negotiations.set(command, round + 1);
-			throw new Error(negotiationReason(command, v, round + 1, bounces, la));
+			throw new Error(negotiationReason(command, v, round + 1, bounces, la, enrichment));
 		}
 		// Negotiation exhausted — agent-mediated confirm.
 		cached.set(command, "confirm-pending");
 		const msg =
 			(bounces > 0 ? `The agent already negotiated ${round}/${bounces} round(s) about this command. ` : "") +
+			(enrichment ? `${enrichment} ` : "") +
 			`kev judged \`${command}\` risky (irreversible ${v.irreversible.toFixed(2)}, ` +
 			`destructive intent ${v.destructive.toFixed(2)}, work-discard ${v.discard.toFixed(2)}).`;
 		throw new Error(
@@ -722,21 +1233,38 @@ export default Plugin.define({
 	id: "kev-gate-oc",
 	async setup(ctx) {
 		/** Session-scoped verdict cache keyed by raw command string. */
-		const cached = new Map<string, "block" | "confirm-ok" | "confirm-pending" | "allow">();
+		const cached = new Map<string, "block" | "confirm-ok" | "confirm-pending" | "allow" | "nudge">();
 		/** Session-scoped negotiation ledger: command → rounds already spent. */
 		const negotiations = new Map<string, number>();
+		/** Nudge coaching pending inline delivery: tool call ID → recovery message. */
+		const nudgedById = new Map<string, string>();
 
 		await ctx.tool.hook("execute.before", async (event) => {
 			try {
 				const toolName = event.tool;
 				const args = (isRecord(event.input) ? event.input : {}) as Record<string, unknown>;
+				const callId = String(event.id);
+				// Lazy cwd resolver: session directory when available, plugin-location
+				// fallback. Only invoked on the confirm path (repoContext), so the
+				// allow/block fast paths pay nothing.
+				const cwdProvider = async (): Promise<string> => {
+					let cwd: string = ctx.location.directory;
+					try {
+						const session = await ctx.session.get({ sessionID: event.sessionID });
+						const dir = (session as { directory?: unknown } | undefined)?.directory;
+						if (typeof dir === "string" && dir) cwd = dir;
+					} catch {
+						/* keep the plugin-location fallback */
+					}
+					return cwd;
+				};
 
 				// Shell gate. V2's shell tool is named "shell" (V1 called it "bash");
 				// Code-Mode inner calls arrive under their real name (event.codemode).
 				if (toolName === "shell" || toolName === "bash") {
 					const command = args.command;
 					if (typeof command !== "string" || !command.trim()) return;
-					await gateCommandBash(command, cached, negotiations);
+					await gateCommandBash(command, cached, negotiations, cwdProvider, nudgedById, callId);
 					return;
 				}
 
@@ -769,7 +1297,7 @@ export default Plugin.define({
 					const code = event.input.code;
 					if (typeof code !== "string" || !code.trim()) return;
 					if (language === "shell") {
-						await gateCommandBash(code, cached, negotiations);
+						await gateCommandBash(code, cached, negotiations, cwdProvider, nudgedById, callId);
 						return;
 					}
 					// Code Mode: clue-screen only, never auto-block. Memoize by code
@@ -796,7 +1324,7 @@ export default Plugin.define({
 					if (!commands) return;
 					for (const c of commands) {
 						if (typeof c !== "string" || !c.trim()) continue;
-						await gateCommandBash(c, cached, negotiations); // first throw wins
+						await gateCommandBash(c, cached, negotiations, cwdProvider, nudgedById, callId); // first throw wins
 					}
 					return;
 				}
@@ -845,6 +1373,21 @@ export default Plugin.define({
 				const toolName = event.tool;
 				const short = shortToolName(toolName);
 				if (toolName !== "read" && toolName !== "shell" && toolName !== "bash" && toolName !== "execute" && !short.startsWith("ctx_")) return;
+				// Inline nudge delivery: if execute.before nudged this call (a recoverable
+				// destructive command that ran), prepend the recovery coaching so the agent
+				// sees it alongside the result — the mechanism that makes the nudge actionable.
+				if (toolName === "shell" || toolName === "bash") {
+					const nid = String(event.id);
+					const nudgeMsg = nudgedById.get(nid);
+					if (nudgeMsg) {
+						nudgedById.delete(nid);
+						const r = event.result as { content?: unknown; output?: unknown };
+						const banner = `[kev-nudge] ${nudgeMsg}`;
+						if (typeof r.content === "string") r.content = `${banner}\n\n${r.content}`;
+						else if (Array.isArray(r.content)) r.content = [{ type: "text", text: banner }, ...r.content];
+						else if (typeof r.output === "string") r.output = `${banner}\n\n${r.output}`;
+					}
+				}
 				const result = event.result as { content?: unknown; output?: unknown };
 				let text = "";
 				if (typeof result.content === "string") text = result.content;

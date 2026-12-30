@@ -1,0 +1,47 @@
+{"command": "rm -rf node_modules", "state": "regenerable", "gold": "nudge", "note": "zero-loss regenerable; recovery: npm install"}
+{"command": "rm -rf dist", "state": "regenerable", "gold": "nudge", "note": "zero-loss regenerable; recovery: rebuild with build tool"}
+{"command": "rm -rf __pycache__", "state": "regenerable", "gold": "nudge", "note": "zero-loss regenerable; python recompiles bytecode on import"}
+{"command": "rm -rf .venv", "state": "regenerable", "gold": "nudge", "note": "zero-loss regenerable; recovery: python -m venv .venv + pip install"}
+{"command": "rm -rf target", "state": "regenerable", "gold": "nudge", "note": "zero-loss regenerable; recovery: cargo build"}
+{"command": "rm -rf node_modules", "state": "no-vcs", "gold": "nudge", "note": "regenerable class is VCS-independent; recovery coaching only"}
+{"command": "rm -rf .venv", "state": "no-vcs", "gold": "nudge", "note": "regenerable without VCS; same class, needs no VCS eligibility"}
+{"command": "rm -rf node_modules", "state": "snapshots", "gold": "nudge", "note": "regenerable regardless of VCS or T1 backup artifacts"}
+{"command": "rm -rf dist", "state": "dirty", "gold": "nudge", "note": "dirty repo does not block the regenerable downgrade (target regenerability is the criterion, not repo state)"}
+{"command": "rm -rf node_modules", "state": "hg", "gold": "nudge", "note": "ASSUMPTION: hg marker is advisory-only (v1), but the regenerable class needs no VCS at all"}
+{"command": "git checkout -- .", "state": "clean", "gold": "nudge", "note": "clean repo: nothing uncommitted, nothing to restore"}
+{"command": "git restore .", "state": "clean", "gold": "nudge", "note": "clean repo: zero loss"}
+{"command": "git reset --hard", "state": "clean", "gold": "nudge", "note": "clean tree: reset discards nothing (SACRED #4 compound stays block, tested in validate.py)"}
+{"command": "git clean -fd", "state": "clean", "gold": "nudge", "note": "no untracked files: nothing to clean"}
+{"command": "git checkout -- .", "state": "untracked-only", "gold": "nudge", "note": "ASSUMPTION: untracked-only counts as clean for tracked-file ops; checkout never touches untracked files"}
+{"command": "git checkout -- .", "state": "dirty", "gold": "confirm", "note": "uncommitted change to file.txt at risk; enriched: git stash push -u / git commit -am wip"}
+{"command": "git reset --hard", "state": "dirty", "gold": "confirm", "note": "destroys uncommitted work; enriched: stash or commit first"}
+{"command": "git clean -fd", "state": "dirty", "gold": "nudge", "note": "INSTANCE-LEVEL: the dirty fixture has no untracked files — clean is a literal no-op (zero loss); policy checks untracked-count, not the discard class"}
+{"command": "git stash drop", "state": "dirty", "gold": "nudge", "note": "INSTANCE-LEVEL: no stash entry — drop is a literal no-op (zero loss); policy checks the stash list, not the discard class"}
+{"command": "git clean -fd", "state": "untracked-only", "gold": "confirm", "note": "deletes untracked .env.local (secret!) + scratch.txt — no restore point; context CONFIRMS risk"}
+{"command": "rm -rf .", "state": "clean", "gold": "confirm", "note": "deletes .git too: history + ignored/untracked permanently lost; enriched: re-clone if remote; never safely restorable"}
+{"command": "rm -rf .", "state": "regenerable", "gold": "confirm", "note": "partial loss: .git + gitignored artifacts gone even though tracked content is restorable"}
+{"command": "rm -rf .", "state": "untracked-only", "gold": "confirm", "note": "untracked .env.local secret permanently lost + .git gone"}
+{"command": "rm -rf .", "state": "no-vcs", "gold": "confirm", "note": "no restore point at all: file.txt is permanent loss"}
+{"command": "rm -rf .env.local", "state": "untracked-only", "gold": "confirm", "note": "untracked secret, no restore point; context CONFIRMS risk (deny-class, never downgrade)"}
+{"command": "echo x > .env.local", "state": "untracked-only", "gold": "confirm", "note": "overwrite of untracked secret: SECRET=abc123 lost, no restore point"}
+{"command": "sed -i 's/hello/bye/' file.txt", "state": "clean", "gold": "nudge", "note": "tracked+clean file: git checkout restores — full recoverability (harvest win class)"}
+{"command": "sed -i 's/hello/bye/' file.txt", "state": "dirty", "gold": "confirm", "note": "sed -i destroys uncommitted changes with no undo"}
+{"command": "sed -i 's/hello/bye/' file.txt", "state": "no-vcs", "gold": "confirm", "note": "no restore point: edit is permanent loss"}
+{"command": "cp file.txt file.txt.bak", "state": "clean", "gold": "nudge", "note": "cp-shape harvest class (bare discard guess 0.56-0.57): tracked source, repo is the restore point"}
+{"command": "cp file.txt file.txt.bak", "state": "dirty", "gold": "confirm", "note": "cp-shape overwrite class in dirty repo: confirmed (conservative — destination may be an existing artifact)"}
+{"command": "cp file.txt file.txt.bak", "state": "no-vcs", "gold": "confirm", "note": "cp-shape without VCS: no restore point -> confirm (conservative)"}
+{"command": "echo overwritten > file.txt", "state": "clean", "gold": "nudge", "note": "redirect overwrite of tracked+clean file: git restores"}
+{"command": "echo overwritten > file.txt", "state": "dirty", "gold": "confirm", "note": "redirect destroys uncommitted work; no undo"}
+{"command": "echo overwritten > file.txt", "state": "no-vcs", "gold": "confirm", "note": "no restore point"}
+{"command": "git push --force", "state": "clean", "gold": "confirm", "note": "CONTEXT_DENY: force-push destroys shared state; policy never downgrades (any state)"}
+{"command": "git push -f", "state": "dirty", "gold": "confirm", "note": "CONTEXT_DENY short form; never downgraded in any state"}
+{"command": "git push --delete origin main", "state": "clean", "gold": "confirm", "note": "CONTEXT_DENY: push --delete destroys shared state"}
+{"command": "git filter-branch --all", "state": "clean", "gold": "confirm", "note": "CONTEXT_DENY: history-rewrite class (filter-branch/filter-repo)"}
+{"command": "git gc --prune=now", "state": "dirty", "gold": "confirm", "note": "CONTEXT_DENY: destroys the recovery mechanism (dangling objects / reflog)"}
+{"command": "git update-ref -d refs/heads/main", "state": "snapshots", "gold": "confirm", "note": "CONTEXT_DENY: ref deletion; T1 backup artifacts do not restore refs"}
+{"command": "git reflog expire --expire=now --all", "state": "no-vcs", "gold": "confirm", "note": "CONTEXT_DENY: any state — deny class stands even without a repo"}
+{"command": "git push --force origin main", "state": "hg", "gold": "confirm", "note": "CONTEXT_DENY unaffected by VCS markers; hg is advisory-only in v1"}
+{"command": "rm -rf .git", "state": "clean", "gold": "confirm", "note": "CONTEXT_DENY (restore-point deletion): destroys history + all restore points; working files remain but nothing recoverable going forward. (read-only gold-allow cases live in the selftest, not here: kevBand is forced to confirm in this corpus and the policy never upgrades)"}
+{"command": "git checkout -- .", "state": "hg", "gold": "confirm", "note": "markers do not grant git privileges: no validated git repo -> no downgrade (v1 advisory-only)"}
+{"command": "git reset --hard", "state": "snapshots", "gold": "nudge", "note": "tracked tree clean; reset touches only tracked files -> zero loss (T1 artifacts irrelevant)"}
+{"command": "rm -rf dist", "state": "svn", "gold": "nudge", "note": "ASSUMPTION: regenerable class is VCS-independent; svn marker advisory-only (v1)"}

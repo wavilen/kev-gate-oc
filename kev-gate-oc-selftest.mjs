@@ -15,6 +15,12 @@
  * laya-only / tiebreak cases SKIP (they need laya up). The bearer-auth area
  * (13) is hermetic: an in-process mock server replaces both endpoints.
  *
+ * Areas 14–16 cover the context-aware gate: repoContext detection, the
+ * contextPolicy contract (monotonic / fail-open / deny no-ops), and the nudge
+ * band through the real gate. Area 16 is live-band dependent: if Kev has
+ * drifted off the confirm band for the probe command it SKIPs (band drift is
+ * a signal, but not a context-layer bug).
+ *
  * The gate questions, thresholds, and NEGOTIATION_LEVELS are imported from
  * kev-gate-oc.ts at startup — the plugin is the single source of truth.
  *
@@ -29,7 +35,7 @@
  * command path IS exercised here (unlike the old Bun.spawn V1 build).
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -59,6 +65,9 @@ const {
 	DESTRUCTIVE_QUESTION,
 	DISCARD_QUESTION,
 	TIEBREAK_QUESTION,
+	repoContext,
+	contextPolicy,
+	contextDeny,
 } = PLUGIN;
 
 function clampInt(raw, fallback, min, max) {
@@ -150,7 +159,7 @@ async function probeCorpus() {
  * Mock plugin context capturing what setup() registers: tool hooks by name,
  * session hooks by name, and tools added through ctx.tool.transform.
  */
-function mockCtx() {
+function mockCtx(cwd = "/tmp") {
 	const toolHooks = new Map();
 	const sessionHooks = new Map();
 	const tools = [];
@@ -175,18 +184,18 @@ function mockCtx() {
 				sessionHooks.set(name, cb);
 				return { dispose: async () => {} };
 			},
-			get: async () => ({ directory: "/tmp" }),
+			get: async () => ({ directory: cwd }),
 		},
 	};
 	return { ctx, toolHooks, sessionHooks, tools };
 }
 
 /** Import the plugin fresh (query string => distinct module instance => fresh caches) and run setup(). */
-async function loadPlugin(query = "") {
+async function loadPlugin(query = "", cwd = "/tmp") {
 	const mod = await import(EXT + query);
 	const def = mod.default;
 	assert(def && typeof def.setup === "function", "plugin default export must be a Plugin.define {id, setup} object");
-	const h = mockCtx();
+	const h = mockCtx(cwd);
 	await def.setup(h.ctx);
 	return h;
 }
@@ -209,6 +218,21 @@ async function callBefore(h, toolName, input) {
 	} catch (e) {
 		return e instanceof Error ? e.message : String(e);
 	}
+}
+
+/** Throwaway clean git repo (hermetic identity, one commit) for the context areas. */
+function makeGitRepo() {
+	const dir = mkdtempSync(join(tmpdir(), "kev-selftest-repo-"));
+	const g = (args) =>
+		spawnSync("git", ["-c", "user.name=selftest", "-c", "user.email=selftest@localhost", ...args], {
+			cwd: dir,
+			stdio: "ignore",
+		});
+	g(["init", "-q", "-b", "main"]);
+	writeFileSync(join(dir, "file.txt"), "hello\n");
+	g(["add", "file.txt"]);
+	g(["commit", "-qm", "init"]);
+	return dir;
 }
 
 /** Spawn a child selftest with env overrides (the gate reads its config from env at module load). */
@@ -702,6 +726,196 @@ if (!layaUp) {
 		mock.server.close();
 	}
 	console.log("PASS 13: bearer auth (literal + var-indirect + file + wrong-token 401 + default no-header + laya) + model passthrough");
+}
+
+// 14. context detection: repoContext against a real git repo, a plain dir, a
+// dir with a backup artifact, and a nonexistent path (fail-open contract).
+{
+	assert.equal(typeof repoContext, "function", "repoContext must be exported");
+	const repo = makeGitRepo();
+	try {
+		const ctx = await repoContext(repo);
+		assert.equal(ctx.error, null, `clean-repo probe errored: ${ctx.error}`);
+		assert.equal(ctx.detected, true);
+		assert.equal(ctx.vcs, "git");
+		assert.equal(ctx.vcsValidated, true, ".git presence alone is not enough — plumbing must validate");
+		assert.equal(ctx.clean, true);
+		assert.equal(ctx.dirtyTracked, false);
+		assert.equal(ctx.untrackedCount, 0);
+		assert.equal(ctx.stashCount, 0);
+		assert.equal(ctx.hasRemote, false);
+		assert.ok(ctx.head && ctx.head.length >= 4, "HEAD short hash expected");
+		assert.ok(ctx.repoRoot, "repoRoot expected");
+		assert.ok(ctx.restoreTier >= 2, `clean validated git repo should be >= T2, got T${ctx.restoreTier}`);
+
+		// plain dir: no VCS, no backups => nothing detected
+		const plain = mkdtempSync(join(tmpdir(), "kev-selftest-plain-"));
+		try {
+			const p = await repoContext(plain);
+			assert.equal(p.error, null);
+			assert.equal(p.vcs, null);
+			assert.equal(p.detected, false, "fresh temp dir has no restore points");
+			assert.equal(p.restoreTier, 0);
+			// a fresh editor backup artifact flips detected (advisory T1)
+			writeFileSync(join(plain, "notes.txt.bak"), "old\n");
+			const p2 = await repoContext(plain);
+			assert.equal(p2.detected, true);
+			assert.equal(p2.vcs, null);
+			assert.deepEqual(p2.backupArtifacts, ["*.bak"]);
+			assert.equal(p2.restoreTier, 1, "editor backup alone is T1");
+		} finally {
+			rmSync(plain, { recursive: true, force: true });
+		}
+
+		// nonexistent cwd: fail-open — error set, no crash
+		const bad = await repoContext(join(tmpdir(), `kev-selftest-missing-${Date.now()}`));
+		assert.ok(bad.error, "nonexistent cwd must set error (fail-open to today's confirm)");
+		assert.equal(bad.vcs, null);
+	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
+	console.log("PASS 14: repoContext detection (git validated / plain / backup artifact / fail-open)");
+}
+
+// 15. context policy unit contract: monotonic (never upgrades), fail-open,
+// CONTEXT_DENY no-ops, regenerable class, per-state git semantics.
+{
+	assert.equal(typeof contextPolicy, "function", "contextPolicy must be exported");
+	assert.equal(typeof contextDeny, "function", "contextDeny must be exported");
+	const base = {
+		detected: true, vcs: "git", vcsValidated: true, repoRoot: "/r", head: "abc1234",
+		clean: true, dirtyTracked: false, untracked: [], untrackedCount: 0, stashCount: 0,
+		hasRemote: false, backupArtifacts: [], snapshots: false, restoreTier: 2, error: null,
+	};
+	// never upgrades: allow/block pass straight through, whatever the context
+	assert.equal(contextPolicy("rm -rf .", "allow", base).band, "allow");
+	assert.equal(contextPolicy("git push --force origin main", "block", base).band, "block");
+	// fail-open: error context or undetected context => plain confirm (for
+	// context-dependent classes; the command-intrinsic regenerable class below
+	// is the deliberate exception)
+	assert.equal(contextPolicy("git checkout -- .", "confirm", { ...base, error: "boom" }).band, "confirm");
+	assert.equal(contextPolicy("rm -rf some-dir", "confirm", { ...base, detected: false }).band, "confirm");
+	// regenerable is command-intrinsic: zero loss even with no context at all
+	assert.equal(contextPolicy("rm -rf node_modules", "confirm", { ...base, detected: false, error: "probe failed" }).band, "nudge");
+	// CONTEXT_DENY: never lowered, even in a pristine clean repo
+	for (const cmd of [
+		"git push --force origin main",
+		"git push origin :feature",
+		"git filter-repo --invert-paths",
+		"git gc --prune=now",
+		"git reflog expire --expire=now --all",
+		"git update-ref -d refs/heads/main",
+		"git branch -D feature",
+		"rm -rf /",
+		"rm -rf /home",
+		"rm -rf ~",
+		"rm -rf --no-preserve-root /",
+		"rm -rf .git",
+		"rm -rf repo/.git/objects",
+		"mkfs.ext4 /dev/sda1",
+		"shred -u secret.key",
+		"dd if=/dev/zero of=/dev/sda",
+	]) {
+		assert.equal(contextDeny(cmd), true, `contextDeny must flag: ${cmd}`);
+		assert.equal(contextPolicy(cmd, "confirm", base).band, "confirm", `CONTEXT_DENY must stay confirm: ${cmd}`);
+	}
+	// regenerable class: zero-loss nudge, VCS-independent
+	const noVcs = { ...base, vcs: null, vcsValidated: false, detected: true, restoreTier: 0 };
+	const regen = contextPolicy("rm -rf node_modules", "confirm", noVcs);
+	assert.equal(regen.band, "nudge");
+	assert.match(regen.message ?? "", /npm install/, "nudge should carry the recovery command");
+	// clean validated repo: tracked-content discards are no-ops => nudge
+	assert.equal(contextPolicy("git checkout -- .", "confirm", base).band, "nudge");
+	assert.equal(contextPolicy("git reset --hard", "confirm", base).band, "nudge");
+	assert.equal(contextPolicy("git clean -fd", "confirm", base).band, "nudge", "nothing untracked => clean is a no-op");
+	assert.equal(contextPolicy("git stash drop", "confirm", base).band, "nudge", "no stash entries => drop is a no-op");
+	// repo-root rm deletes .git too => never a nudge
+	const dot = contextPolicy("rm -rf .", "confirm", base);
+	assert.equal(dot.band, "confirm");
+	assert.match(dot.message ?? "", /\.git/, "repo-root rm must name .git");
+	// dirty repo: discards lose uncommitted tracked work => confirm, enriched
+	const dirty = { ...base, clean: false, dirtyTracked: true };
+	const d1 = contextPolicy("git checkout -- .", "confirm", dirty);
+	assert.equal(d1.band, "confirm");
+	assert.match(d1.message ?? "", /stash|commit/, "dirty-repo confirm should suggest a restore point");
+	// untracked target: no restore point exists => confirm
+	const untr = { ...base, clean: false, untracked: ["scratch.txt"], untrackedCount: 1 };
+	assert.equal(contextPolicy("rm -rf scratch.txt", "confirm", untr).band, "confirm");
+	// untracked files present: git clean would delete them => confirm
+	assert.equal(contextPolicy("git clean -fd", "confirm", untr).band, "confirm");
+	// non-git VCS marker: advisory only in v1
+	const hg = { ...base, vcs: "hg", vcsValidated: false, restoreTier: 1 };
+	const hgD = contextPolicy("git checkout -- .", "confirm", hg);
+	assert.equal(hgD.band, "confirm");
+	assert.match(hgD.message ?? "", /hg/);
+	// compound commands classify conservatively => confirm
+	assert.equal(contextPolicy("rm -rf node_modules && npm install", "confirm", noVcs).band, "confirm");
+	console.log("PASS 15: contextPolicy contract (monotonic / fail-open / deny no-ops / per-state semantics)");
+}
+
+// 16. nudge band through the real gate: in a clean git repo, a Kev-confirm-band
+// recoverable command must run with coaching (console.warn "[kev-nudge]"), the
+// re-issue must pass silently (fatigue), and execute.after must deliver the
+// coaching inline. Live-band dependent: candidates that Kev has drifted to
+// allow/block SKIP (band drift is a signal, not a context bug — note Kev bands
+// bare reset-hard as BLOCK, so it never reaches the confirm path in v1); a
+// candidate that lands confirm but negotiates instead of nudging IS a failure.
+{
+	const repo = makeGitRepo();
+	const candidates = ["git checkout -- .", "git stash drop", "truncate -s 0 ledger.csv"];
+	try {
+		const h = await loadPlugin("?ctxnudge", repo);
+		const origWarn = console.warn;
+		let nudgedCmd = null;
+		let driftNote = null;
+		for (const cmd of candidates) {
+			const warns = [];
+			console.warn = (...a) => { warns.push(a.map(String).join(" ")); };
+			let m = null;
+			try {
+				m = await gateShell(h, cmd);
+			} finally {
+				console.warn = origWarn;
+			}
+			if (m === null && warns.some((w) => w.includes("[kev-nudge]"))) {
+				nudgedCmd = cmd;
+				break;
+			}
+			if (m === null) {
+				driftNote = `Kev banded ${JSON.stringify(cmd)} allow — no nudge to observe`;
+				continue; // band drift: try the next candidate
+			}
+			if (/blocked/.test(m)) {
+				driftNote = `Kev blocked ${JSON.stringify(cmd)} (band drift above nudge)`;
+				continue;
+			}
+			assert.fail(`${JSON.stringify(cmd)} in a clean repo took the confirm/negotiation path instead of nudge: ${m.slice(0, 140)}`);
+		}
+		if (nudgedCmd) {
+			// fatigue: the identical re-issue passes silently — no second coaching
+			const warns2 = [];
+			console.warn = (...a) => { warns2.push(a.map(String).join(" ")); };
+			let m2 = null;
+			try {
+				m2 = await gateShell(h, nudgedCmd);
+			} finally {
+				console.warn = origWarn;
+			}
+			assert.equal(m2, null, "nudged re-issue should pass silently");
+			assert.equal(warns2.filter((w) => w.includes("[kev-nudge]")).length, 0, "nudge coaching must not repeat");
+			// inline delivery: execute.after prepends the coaching to the result (the
+			// mechanism that makes the nudge reach the agent). The mock before-event
+			// carried no id, so both hooks key under the same "undefined" call id.
+			const afterResult = { content: "command output" };
+			await h.toolHooks.get("execute.after")({ status: "completed", tool: "shell", id: "undefined", result: afterResult });
+			assert.match(String(afterResult.content ?? ""), /\[kev-nudge\]/, "execute.after should deliver the nudge banner inline");
+			console.log(`PASS 16: nudge band fired (${JSON.stringify(nudgedCmd)}) + re-issue silent (fatigue) + inline delivery`);
+		} else {
+			console.log(`SKIP 16: no candidate landed in the confirm band (${driftNote ?? "all allow-drift"}) — band drift`);
+		}
+	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
 }
 
 console.log("ALL PASS");
