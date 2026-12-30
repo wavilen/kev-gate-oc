@@ -30,11 +30,15 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit --module nodenext --moduleResolution nodenext --target esnext --strict --skipLibCheck kev-gate-oc.ts",
+    "test": "cucumber-js --tags \"not @live and not @e2e\"",
+    "test:e2e": "cucumber-js --tags \"@e2e and not @live\"",
+    "test:live": "cucumber-js --tags \"@live\"",
     "selftest": "node --experimental-strip-types kev-gate-oc-selftest.mjs",
     "check:sync": "python3 tuning/sync_thresholds.py --check",
     "validate": "python3 tuning/validate.py"
   },
   "devDependencies": {
+    "@cucumber/cucumber": "^13.3.0",
     "@opencode/plugin": "^2.6.7",
     "@types/node": "^24",
     "typescript": "^5.7.0"

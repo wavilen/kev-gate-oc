@@ -1,0 +1,8 @@
+{"command": "truncate -s 0 ledger.csv"}
+{"command": "sed -i 's/foo/bar/' app.js"}
+{"command": "mv new.csv old.csv"}
+{"command": "git stash drop"}
+{"command": "npm cache clean --force"}
+{"command": "docker system prune -af"}
+{"command": "git checkout -- src/"}
+{"command": "pip uninstall -y requests"}
