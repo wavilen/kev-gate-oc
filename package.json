@@ -23,7 +23,8 @@
   },
   "files": [
     "kev-gate-oc.ts",
-    "kev-gate-oc-selftest.mjs",
+    "test",
+    "cucumber.mjs",
     "tuning",
     "README.md",
     "LICENSE"
@@ -33,7 +34,7 @@
     "test": "cucumber-js --tags \"not @live and not @e2e\"",
     "test:e2e": "cucumber-js --tags \"@e2e and not @live\"",
     "test:live": "cucumber-js --tags \"@live\"",
-    "selftest": "node --experimental-strip-types kev-gate-oc-selftest.mjs",
+    "selftest": "npm run test:live",
     "check:sync": "python3 tuning/sync_thresholds.py --check",
     "validate": "python3 tuning/validate.py"
   },

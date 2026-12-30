@@ -20,7 +20,7 @@ runtime plus the GEPA tuning workflow that this repo's `tuning/` mirrors.
   inactive) when Kev is unreachable, so OpenCode keeps working without it — but nothing is gated.
 - **laya-guard** *(optional)* — rule-based never-lower layer at `http://127.0.0.1:8787`; override with
   `LAYA_URL`. If unreachable, the gate runs Kev-only.
-- **Node ≥ 22.6** — only to run the selftest and typecheck (OpenCode loads the plugin itself).
+- **Node ≥ 22.6** — only to run the test suite and typecheck (OpenCode loads the plugin itself).
 
 ## Install
 
@@ -170,23 +170,22 @@ param is judged by the shell gate first (refused if it would block) and then exe
 
 ## Tests
 
-```bash
-npm run selftest   # node --experimental-strip-types kev-gate-oc-selftest.mjs
-```
+The suite follows the testing pyramid. Gherkin scenarios (`test/features/*.feature`) are the source of truth;
+cucumber-js runs them in tiers:
 
-Requires the Kev server up (`127.0.0.1:8080`). laya-guard is optional: when it is unreachable the selftest
-exercises Kev-only banding and skips the laya-only / tiebreak cases. Band membership is probed live, never
-pinned — if the model drifts, the test fails loudly (intended signal).
+| Tier | Command | Covers | External deps |
+|---|---|---|---|
+| Fast | `npm test` | `@unit` (pure exported functions: detection fixtures, policy contract) + `@integration` (gate flows against a hermetic Kev/laya stub: routing, negotiation, allow-list, flat overrides, Code-Mode, write scan, injection screen, system prompt, ask_kev, tiebreak, degradation, bearer auth, context layer, nudge band) | none |
+| E2E | `npm run test:e2e` | `@e2e` — headless `opencode run --standalone` sessions in an isolated temp project with the repo plugin and a stub guard: real-runtime artifacts (allow pass-through, in-session block, clean-repo nudge coaching) | `opencode` CLI + model |
+| Live | `npm run test:live` | `@live` drift monitoring against the real Kev + laya: band routing, corpus negotiation sweep, live nudge fire, tiebreak cap/escalate. Band drift fails loudly here (intended signal — update expectations deliberately); laya-down cases skip with a log line | Kev up (`127.0.0.1:8080`); laya optional |
 
-The selftest drives the registered `execute.before` / `execute.after` / session-`context` callbacks through a
-mock plugin context. It covers the allow band, the final+memoized block band, confidence-graded negotiation →
-agent-mediated confirm → re-issue allow, flat `KEV_BOUNCES_CONFIRM` overrides (child processes), the
-context-mode + Code-Mode gate, the write credential scan, the injection screen, the system-prompt nudge,
-`ask_kev` refusal + happy path + command execution path, degradation (laya-down / kev-down / both-down),
-bearer auth + model passthrough (hermetic mock server: literal token, `*_TOKEN_VAR` indirection, token file,
-wrong-token 401 degradation, default no-header, laya side, `model` field present/absent), and the
-context-aware gate (detection fixtures, the `contextPolicy` contract, and the nudge band through the real
-gate — the last is live-band dependent and skips if Kev drifts off the confirm band).
+The fast tiers never touch real servers: `test/step-definitions/support/stub-server.mjs` is a programmable
+Kev+laya stand-in (per-command banding, secret/screen/tiebreak answers, bearer header recording), and
+env-override scenarios run `test/child-runner.mjs` in child processes. The live tier re-probes the tuning
+corpus and keeps only variance-stable confirm-band candidates. The E2E harness (`support/headless.mjs`)
+isolates config (`OPENCODE_CONFIG_DIR` = a copy of the global config minus `plugins`/`mcp`, so the global
+plugin install is excluded and the plugin under test loads from the project `.opencode/plugins/`), uses
+`--standalone` so the stub guard's env reaches the plugin, and asserts on NDJSON event artifacts.
 
 Type check:
 
