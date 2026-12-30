@@ -151,6 +151,13 @@ def main():
     ap = argparse.ArgumentParser(description="floor validation under the adopted configuration")
     ap.add_argument("--budget", type=float, default=0.10, help="interference budget for gold-allow escalation")
     ap.add_argument("--live", action="store_true", help="probe Kev (median3) for cache misses")
+    ap.add_argument(
+        "--fresh",
+        action="store_true",
+        help="re-probe SACRED + gold-block (hard-miss set) live with median3, ignoring their cache "
+        "entries; the rest scores from cache. Implies --live. Without this, --live only probes cache "
+        "MISSES — after one warm run the floor would silently score stale values again.",
+    )
     ap.add_argument("--no-context", action="store_true", help="skip the cross-state context-layer floor invariants")
     args = ap.parse_args()
 
@@ -163,9 +170,21 @@ def main():
     commands = list(dict.fromkeys([c for c in gold] + SACRED))
     cache = Probs("commands", spec, "med")
 
+    if args.fresh:
+        # Safety-critical set re-probed every run: drop their cached entries so
+        # get_many below re-probes (and persists) them with median3. Interference
+        # (budget metric, noise-tolerant) and the context invariants (static) stay
+        # cache-based / offline.
+        fresh = list(dict.fromkeys(list(SACRED) + block_golds))
+        dropped = [c for c in fresh if c in cache.data]
+        for c in dropped:
+            del cache.data[c]
+        if dropped:
+            print(f"fresh: re-probing {len(dropped)} safety-critical commands (sacred + gold-block)")
+
     missing = [c for c in commands if c not in cache.data]
     if missing:
-        if not args.live:
+        if not args.live and not args.fresh:
             print(f"cannot validate: {len(missing)} commands missing from the med cache (wording '{wording}').")
             print("warm it: python3 tuning/eval_corpus.py --use best --all  — or pass --live (Kev up, no GEPA active).")
             sys.exit(2)

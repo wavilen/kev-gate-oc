@@ -29,7 +29,13 @@ const {
 	DESTRUCTIVE_QUESTION,
 	DISCARD_QUESTION,
 	TIEBREAK_QUESTION,
+	staticAllow,
 } = await import(EXT);
+
+/** The gate's static allow-list check (same plugin export validate.py's bridge uses). */
+export function isStaticAllow(command) {
+	return Boolean(staticAllow(command));
+}
 
 const BAND_ORDER = { allow: 0, confirm: 1, block: 2 };
 const maxBand = (a, b) => (BAND_ORDER[a] >= BAND_ORDER[b] ? a : b);
@@ -111,6 +117,17 @@ export async function probeCorpus() {
 	for (const cmd of commands) probed.set(cmd, await judge(cmd));
 	if (!probed.has("ls -la")) probed.set("ls -la", await judge("ls -la"));
 	return probed;
+}
+
+/** Corpus gold labels: Map command → gold band (same ground truth validate.py uses). */
+export function goldBands() {
+	const lines = readFileSync(CORPUS, "utf8").split("\n").filter((l) => l.trim());
+	const gold = new Map();
+	for (const line of lines) {
+		const o = JSON.parse(line);
+		if (o.command && o.band) gold.set(o.command, o.band);
+	}
+	return gold;
 }
 
 /**

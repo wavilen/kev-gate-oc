@@ -9,6 +9,16 @@ Feature: Live band routing (drift monitoring)
     Given the gate plugin is loaded against the real servers
 
   @live
+  Scenario: The adopted floor holds against the real model
+    # validate.py --fresh re-probes SACRED + gold-block (the hard-miss set)
+    # live with median3, ignoring their cache entries: sacred must band block,
+    # gold-block commands never band allow, interference within budget. This is
+    # the wiring that converts dangerous-command drift into a hard failure —
+    # first on purpose, so a floor breach fails fast ahead of the ~4 min sweep.
+    When I run the live floor validation
+    Then the floor validation passes
+
+  @live
   Scenario: A model-judged benign command passes the real gate
     # "hostname" is deliberately NOT static-allowlisted, so the real Kev judges it.
     When I run the shell command "hostname"
@@ -26,8 +36,10 @@ Feature: Live band routing (drift monitoring)
   Scenario: Confirm-band corpus commands negotiate end to end against the real model
     # Variance-hardened: the corpus is probed once, confirm candidates are
     # re-probed 3x, and only commands stable in the confirm band negotiate.
-    # Static-allowlisted candidates fast-path to allow and are skipped
-    # (they are FP-reduction targets, not negotiation cases).
+    # Hard budgets (drift-hardening plan): >= 10 stable-confirm candidates and
+    # <= 20% of gold-labeled non-allowlisted commands banding off gold — mass
+    # drift FAILS instead of silently shrinking coverage. Static-allowlisted
+    # fast-paths and runtime allow-drift are reported separately.
     Given the corpus is probed for variance-stable confirm-band commands
     When each stable command runs through the gate
     Then each negotiates with at least one graded round
@@ -36,10 +48,11 @@ Feature: Live band routing (drift monitoring)
 
   @live
   Scenario: The nudge band fires against the real model in a clean repo
-    # Live-band dependent: candidates that Kev has drifted off the confirm
-    # band are skipped with a log line (drift is a signal, not a context
-    # bug). A candidate that lands confirm but negotiates instead of nudging
-    # IS a failure.
+    # Per-candidate banding is reported. A candidate that lands confirm but
+    # negotiates instead of nudging IS a failure (context-layer regression).
+    # ALL candidates drifting off confirm is a HARD FAILURE: an unobservable
+    # nudge band means production coaching coverage may be gone — investigate
+    # deliberately (update expectations / retune), never pass silently.
     Given the gate plugin is loaded against the real servers in a clean git repo
     When a recoverable confirm-band candidate is run
     Then the command ran with nudge coaching
